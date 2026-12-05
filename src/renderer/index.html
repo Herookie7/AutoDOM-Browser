@@ -52,9 +52,10 @@
       </form>
 
       <div class="toolbar-actions">
-        <button id="btn-desktop-mode" class="icon-btn" title="Toggle Desktop Site Mode" aria-label="Desktop Mode">
-          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
-        </button>
+        <div class="viewport-toggle" role="group" aria-label="Viewport Mode">
+          <button id="btn-fit-mobile" class="vp-btn" type="button" title="Fit desktop-only pages to mobile width">Fit Mobile</button>
+          <button id="btn-desktop-mode" class="vp-btn" type="button" title="Use desktop user-agent and 1280px viewport">Desktop Viewport</button>
+        </div>
         <button id="btn-passwords" class="icon-btn icon-btn-badge" title="Saved Passwords &amp; Autofill" aria-label="Passwords">
           <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8" r="2.5"/><path d="M8 8h6M12 8v2M14 8v1.5"/></svg>
           <span id="passwords-dot" class="icon-dot hidden"></span>
@@ -92,8 +93,29 @@
       <div class="placeholder-hint">Loading page…</div>
     </section>
 
-    <aside id="automation-drawer" class="drawer">
+    <aside id="automation-drawer" class="drawer" data-snap="half">
       <div id="drawer-resize-handle" class="drawer-resize-handle" title="Drag to resize panel"></div>
+
+      <div id="sheet-chrome" class="sheet-chrome">
+        <div id="sheet-drag-handle" class="sheet-drag-handle" role="slider" aria-label="Drag bottom sheet">
+          <span class="sheet-pill-grabber"></span>
+        </div>
+        <div id="sheet-peek-bar" class="sheet-peek-bar">
+          <div class="sheet-peek-info">
+            <span id="peek-job-status" class="pill pill-idle">IDLE</span>
+            <span id="peek-job-progress" class="peek-progress">0 / 0</span>
+          </div>
+          <div class="sheet-snap-controls">
+            <button id="btn-peek-stop" class="btn btn-stop-pill sheet-stop-btn" type="button" title="Emergency Stop">Stop</button>
+            <div class="snap-pills" role="group" aria-label="Sheet Height">
+              <button class="snap-pill" data-snap="peek" type="button">Peek</button>
+              <button class="snap-pill active" data-snap="half" type="button">Half</button>
+              <button class="snap-pill" data-snap="full" type="button">Full</button>
+            </div>
+            <button id="btn-sheet-close" class="icon-btn sheet-close-btn" type="button" aria-label="Close Automation Sheet">×</button>
+          </div>
+        </div>
+      </div>
 
       <div class="drawer-header">
         <nav class="segmented-tabs" role="tablist">
@@ -107,6 +129,42 @@
           <button class="dtab" data-panel="logins" role="tab">Logins</button>
         </nav>
       </div>
+
+      <!-- MOBILE HALF-SNAP QUICK WORKSPACE (45% height) -->
+      <section id="mobile-half-quick" class="mobile-half-quick">
+        <div class="card-block card-compact half-summary-card">
+          <div class="half-summary-top">
+            <div class="half-stats-row">
+              <span><strong id="half-stat-inputs">0</strong> inputs</span>
+              <span>·</span>
+              <span><strong id="half-stat-tables">0</strong> tables</span>
+              <span>·</span>
+              <span><strong id="half-stat-actions">0</strong> actions</span>
+            </div>
+            <button id="btn-half-inspect" class="btn btn-xs btn-secondary half-mini-btn" type="button">Scan</button>
+          </div>
+          <div class="btn-row" style="margin-top:8px;">
+            <button id="btn-half-copy-blueprint" class="btn btn-primary flex-1" type="button">Copy AI Blueprint</button>
+          </div>
+        </div>
+
+        <div class="half-script-box">
+          <div class="section-row" style="margin-bottom:5px;">
+            <label for="half-script-input" class="group-title">Quick JS Paste</label>
+            <span class="item-meta" id="half-data-badge">0 rows</span>
+          </div>
+          <textarea
+            id="half-script-input"
+            class="editor-area editor-half"
+            spellcheck="false"
+            placeholder="Paste AI JavaScript here…"
+          ></textarea>
+          <div class="action-bar" style="margin-top:8px;">
+            <button id="btn-half-dry-run" class="btn btn-secondary flex-1" type="button">Dry-Run</button>
+            <button id="btn-half-run" class="btn btn-primary flex-1" type="button">Run</button>
+          </div>
+        </div>
+      </section>
 
       <!-- INSPECT PANEL -->
       <section id="panel-inspect" class="drawer-panel active">
@@ -370,9 +428,12 @@
         </div>
       </section>
 
-      <div id="toast-bar" class="toast hidden"></div>
     </aside>
   </main>
+
+  <nav id="mobile-thumb-bar" class="mobile-thumb-bar" aria-label="Mobile Navigation &amp; Automation Controls"></nav>
+
+  <div id="toast-bar" class="toast hidden"></div>
 
   <script src="../core/prompt-builder.js"></script>
   <script src="../core/presets.js"></script>

@@ -11,9 +11,11 @@ contextBridge.exposeInMainWorld('autodomShell', {
   goBack: () => ipcRenderer.invoke('shell:go-back'),
   goForward: () => ipcRenderer.invoke('shell:go-forward'),
   reload: () => ipcRenderer.invoke('shell:reload'),
-  setDrawerOpen: (open, width) => ipcRenderer.invoke('shell:set-drawer', { open, width }),
+  setDrawerOpen: (open, width, snap) => ipcRenderer.invoke('shell:set-drawer', { open, width, snap }),
   setChromeHeight: (height) => ipcRenderer.invoke('shell:set-chrome-height', height),
+  setLayoutInsets: (insets) => ipcRenderer.invoke('shell:set-layout-insets', insets),
   toggleDesktopMode: () => ipcRenderer.invoke('shell:toggle-desktop-mode'),
+  setDesktopMode: (desktop) => ipcRenderer.invoke('shell:set-desktop-mode', desktop),
 
   inspectPage: (opts) => ipcRenderer.invoke('autodom:inspect', opts),
   toggleXRay: (show) => ipcRenderer.invoke('autodom:toggle-xray', show),

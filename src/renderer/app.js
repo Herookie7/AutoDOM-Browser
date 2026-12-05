@@ -14,6 +14,10 @@
     urlInput: document.getElementById('url-input'),
     urlOriginBadge: document.getElementById('url-origin-badge'),
     loadingBar: document.getElementById('loading-bar'),
+    chromeNavControls: document.querySelector('.nav-controls'),
+    chromeToolbarActions: document.querySelector('.toolbar-actions'),
+    mobileThumbBar: document.getElementById('mobile-thumb-bar'),
+    btnFitMobile: document.getElementById('btn-fit-mobile'),
     btnDesktopMode: document.getElementById('btn-desktop-mode'),
     btnPasswords: document.getElementById('btn-passwords'),
     passwordsDot: document.getElementById('passwords-dot'),
@@ -22,6 +26,22 @@
     btnToggleDrawer: document.getElementById('btn-toggle-drawer'),
     drawer: document.getElementById('automation-drawer'),
     resizeHandle: document.getElementById('drawer-resize-handle'),
+    sheetDragHandle: document.getElementById('sheet-drag-handle'),
+    peekJobStatus: document.getElementById('peek-job-status'),
+    peekJobProgress: document.getElementById('peek-job-progress'),
+    btnPeekStop: document.getElementById('btn-peek-stop'),
+    btnSheetClose: document.getElementById('btn-sheet-close'),
+    snapPills: Array.from(document.querySelectorAll('.snap-pill')),
+
+    halfStatInputs: document.getElementById('half-stat-inputs'),
+    halfStatTables: document.getElementById('half-stat-tables'),
+    halfStatActions: document.getElementById('half-stat-actions'),
+    btnHalfInspect: document.getElementById('btn-half-inspect'),
+    btnHalfCopyBlueprint: document.getElementById('btn-half-copy-blueprint'),
+    halfScriptInput: document.getElementById('half-script-input'),
+    halfDataBadge: document.getElementById('half-data-badge'),
+    btnHalfDryRun: document.getElementById('btn-half-dry-run'),
+    btnHalfRun: document.getElementById('btn-half-run'),
 
     savePasswordBar: document.getElementById('save-password-bar'),
     savePwUser: document.getElementById('save-pw-user'),
@@ -111,6 +131,9 @@
   let toastTimer = null;
   let activeFieldFilter = 'all';
   let currentAllFields = [];
+  let currentSheetSnap = 'half';
+  let activePanelName = 'inspect';
+  let lastViewportIsMobile = null;
 
   const SNIPPETS = {
     setValue: `await autodom.setValue('#field-selector', 'value');`,
@@ -135,13 +158,73 @@ for (const row of autodom.data) {
     }, 2800);
   }
 
+  function updateHalfTabMode() {
+    const showFullTabInHalf = ['job', 'recipes', 'logins'].includes(activePanelName);
+    els.drawer.classList.toggle('half-tab-override', showFullTabInHalf);
+  }
+
+  function applySheetSnapUi(snap) {
+    currentSheetSnap = snap || 'half';
+    els.drawer.dataset.snap = currentSheetSnap;
+    els.drawer.style.height = '';
+    for (const pill of els.snapPills) {
+      pill.classList.toggle('active', pill.dataset.snap === currentSheetSnap);
+    }
+    updateHalfTabMode();
+    if (typeof window.__autodomForcePushInsets === 'function') {
+      requestAnimationFrame(window.__autodomForcePushInsets);
+    }
+  }
+
+  function setDrawerSnap(snap, open = true) {
+    applySheetSnapUi(snap);
+    return api.setDrawerOpen(open, undefined, currentSheetSnap);
+  }
+
+  function syncResponsiveToolbar() {
+    const isMobile = window.innerWidth < 768;
+    if (isMobile && els.mobileThumbBar) {
+      if (lastViewportIsMobile !== true) {
+        els.mobileThumbBar.append(
+          els.btnBack,
+          els.btnForward,
+          els.btnInspect,
+          els.btnKillSwitch,
+          els.btnToggleDrawer
+        );
+      }
+      const hideBar = Boolean(shellState?.drawerOpen);
+      els.mobileThumbBar.classList.toggle('hidden', hideBar);
+      if (lastViewportIsMobile !== true) {
+        applySheetSnapUi(currentSheetSnap);
+      }
+    } else {
+      if (lastViewportIsMobile === true) {
+        if (els.chromeNavControls) {
+          els.chromeNavControls.prepend(els.btnBack, els.btnForward);
+        }
+        if (els.chromeToolbarActions) {
+          els.chromeToolbarActions.append(els.btnInspect, els.btnKillSwitch, els.btnToggleDrawer);
+        }
+        els.drawer.style.height = '';
+      }
+      if (els.mobileThumbBar) els.mobileThumbBar.classList.add('hidden');
+    }
+    lastViewportIsMobile = isMobile;
+    if (typeof window.__autodomForcePushInsets === 'function') {
+      requestAnimationFrame(window.__autodomForcePushInsets);
+    }
+  }
+
   function switchDrawerPanel(panelName) {
+    activePanelName = panelName || 'inspect';
     for (const btn of els.dtabs) {
-      btn.classList.toggle('active', btn.dataset.panel === panelName);
+      btn.classList.toggle('active', btn.dataset.panel === activePanelName);
     }
     for (const [name, panel] of Object.entries(els.panels)) {
-      panel.classList.toggle('active', name === panelName);
+      panel.classList.toggle('active', name === activePanelName);
     }
+    updateHalfTabMode();
   }
 
   function escapeHtml(str) {
@@ -189,6 +272,7 @@ for (const row of autodom.data) {
     }
 
     els.dataRowsBadge.textContent = `${rowCount} rows`;
+    if (els.halfDataBadge) els.halfDataBadge.textContent = `${rowCount} rows`;
     if (cols.length > 0) {
       els.dataColumnsBar.classList.remove('hidden');
       els.dataColumnsBar.innerHTML = cols
@@ -313,6 +397,9 @@ for (const row of autodom.data) {
       els.statTables.textContent = '0';
       els.statActions.textContent = '0';
       els.statFrames.textContent = '1';
+      if (els.halfStatInputs) els.halfStatInputs.textContent = '0';
+      if (els.halfStatTables) els.halfStatTables.textContent = '0';
+      if (els.halfStatActions) els.halfStatActions.textContent = '0';
       els.tablesList.innerHTML =
         'Click <strong>Inspect</strong> in the toolbar to map form fields, labels, and table columns.';
       els.tablesList.className = 'list-stack empty-state';
@@ -337,6 +424,9 @@ for (const row of autodom.data) {
     els.statTables.textContent = String(allTables.length);
     els.statActions.textContent = String(actionsCount);
     els.statFrames.textContent = String(frames.length || 1);
+    if (els.halfStatInputs) els.halfStatInputs.textContent = String(inputsCount);
+    if (els.halfStatTables) els.halfStatTables.textContent = String(allTables.length);
+    if (els.halfStatActions) els.halfStatActions.textContent = String(actionsCount);
 
     if (allTables.length === 0) {
       els.tablesList.className = 'list-stack';
@@ -373,6 +463,11 @@ for (const row of autodom.data) {
       els.jobTabBadge.classList.add('hidden');
       els.jobStatusPill.textContent = 'Idle';
       els.jobStatusPill.className = 'pill pill-idle';
+      if (els.peekJobStatus) {
+        els.peekJobStatus.textContent = 'IDLE';
+        els.peekJobStatus.className = 'pill pill-idle';
+      }
+      if (els.peekJobProgress) els.peekJobProgress.textContent = '0 / 0';
       els.jobMeta.textContent = 'No active workflow on this tab.';
       els.jobProgressFill.style.width = '0%';
       els.jobProgressText.textContent = '0 / 0 completed';
@@ -412,6 +507,14 @@ for (const row of autodom.data) {
 
     els.jobTabBadge.textContent = total > 0 ? `${done}/${total}` : String(done);
     els.jobTabBadge.classList.remove('hidden');
+
+    if (els.peekJobStatus) {
+      els.peekJobStatus.textContent = job.status.replace('_', ' ').toUpperCase();
+      els.peekJobStatus.className = `pill ${pillCls}`;
+    }
+    if (els.peekJobProgress) {
+      els.peekJobProgress.textContent = total > 0 ? `${done}/${total}` : `${done} done`;
+    }
 
     const atGuard = job.status === 'submit_guard';
     els.submitGuardBanner.classList.toggle('hidden', !atGuard);
@@ -477,6 +580,7 @@ for (const row of autodom.data) {
       card.querySelector('.load-btn').addEventListener('click', (e) => {
         e.stopPropagation();
         els.scriptInput.value = r.script;
+        if (els.halfScriptInput) els.halfScriptInput.value = r.script;
         els.dataInput.value = r.rawData || '';
         els.chkSubmitGuard.checked = r.submitGuard !== false;
         els.chkPersistent.checked = Boolean(r.persistent);
@@ -592,9 +696,14 @@ for (const row of autodom.data) {
     shellState = state;
     renderTabs(state);
     els.drawer.classList.toggle('collapsed', !state.drawerOpen);
-    if (state.drawerWidth && window.innerWidth > 780) {
-      els.drawer.style.width = `${state.drawerWidth}px`;
+    if (state.drawerSnap) {
+      applySheetSnapUi(state.drawerSnap);
     }
+    if (state.drawerWidth && window.innerWidth >= 768) {
+      els.drawer.style.width = `${state.drawerWidth}px`;
+      els.drawer.style.height = '';
+    }
+    syncResponsiveToolbar();
 
     const tabSummary = (state.tabs || []).find((t) => t.id === state.activeTabId);
     els.loadingBar.classList.toggle('hidden', !tabSummary?.isLoading);
@@ -606,7 +715,11 @@ for (const row of autodom.data) {
       updateOriginBadge(state.activeTab.url);
       els.btnBack.disabled = !tabSummary?.canGoBack;
       els.btnForward.disabled = !tabSummary?.canGoForward;
-      els.btnDesktopMode.classList.toggle('is-active', Boolean(state.activeTab.desktopMode));
+      const isDesktop = Boolean(state.activeTab.desktopMode);
+      els.btnDesktopMode.classList.toggle('is-active', isDesktop);
+      if (els.btnFitMobile) {
+        els.btnFitMobile.classList.toggle('is-active', !isDesktop);
+      }
       els.passwordsDot.classList.toggle(
         'hidden',
         !(state.activeTab.siteCredentialsCount > 0 || state.pendingSaveCredential)
@@ -653,6 +766,89 @@ for (const row of autodom.data) {
     });
   }
 
+  // Draggable Mobile Bottom Sheet (3 snap heights: peek 12%, half 45%, full 88%)
+  if (els.sheetDragHandle) {
+    let sheetDragging = false;
+    let startY = 0;
+    let startHeight = 0;
+    let dragRaf = null;
+
+    const getClientY = (e) => (e.touches && e.touches[0] ? e.touches[0].clientY : e.clientY);
+
+    const startSheetDrag = (e) => {
+      if (window.innerWidth >= 768) return;
+      sheetDragging = true;
+      startY = getClientY(e);
+      startHeight = els.drawer.getBoundingClientRect().height;
+      els.drawer.classList.add('dragging');
+    };
+
+    const moveSheetDrag = (e) => {
+      if (!sheetDragging) return;
+      const vh = window.innerHeight || 800;
+      const dy = startY - getClientY(e);
+      const nextH = Math.max(64, Math.min(Math.round(vh * 0.92), Math.round(startHeight + dy)));
+      els.drawer.style.height = `${nextH}px`;
+      if (!dragRaf && typeof window.__autodomForcePushInsets === 'function') {
+        dragRaf = requestAnimationFrame(() => {
+          dragRaf = null;
+          window.__autodomForcePushInsets();
+        });
+      }
+    };
+
+    const endSheetDrag = () => {
+      if (!sheetDragging) return;
+      sheetDragging = false;
+      els.drawer.classList.remove('dragging');
+      const vh = window.innerHeight || 800;
+      const currentH = els.drawer.getBoundingClientRect().height;
+      els.drawer.style.height = '';
+
+      if (currentH < vh * 0.07) {
+        setDrawerSnap(currentSheetSnap, false);
+        return;
+      }
+
+      const targets = [
+        { snap: 'peek', px: vh * 0.12 },
+        { snap: 'half', px: vh * 0.45 },
+        { snap: 'full', px: vh * 0.88 },
+      ];
+      let best = targets[1];
+      let bestDist = Infinity;
+      for (const t of targets) {
+        const d = Math.abs(currentH - t.px);
+        if (d < bestDist) {
+          bestDist = d;
+          best = t;
+        }
+      }
+      setDrawerSnap(best.snap, true);
+    };
+
+    els.sheetDragHandle.addEventListener('touchstart', startSheetDrag, { passive: true });
+    els.sheetDragHandle.addEventListener('mousedown', startSheetDrag);
+    window.addEventListener('touchmove', moveSheetDrag, { passive: true });
+    window.addEventListener('mousemove', moveSheetDrag);
+    window.addEventListener('touchend', endSheetDrag);
+    window.addEventListener('mouseup', endSheetDrag);
+  }
+
+  for (const pill of els.snapPills) {
+    pill.addEventListener('click', () => {
+      setDrawerSnap(pill.dataset.snap || 'half', true);
+    });
+  }
+  if (els.btnPeekStop) {
+    els.btnPeekStop.addEventListener('click', () => api.stopAll());
+  }
+  if (els.btnSheetClose) {
+    els.btnSheetClose.addEventListener('click', () => setDrawerSnap(currentSheetSnap, false));
+  }
+
+  window.addEventListener('resize', syncResponsiveToolbar);
+
   // Global Keyboard Shortcuts
   window.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
@@ -690,6 +886,7 @@ for (const row of autodom.data) {
     try {
       const content = await file.text();
       els.scriptInput.value = content;
+      if (els.halfScriptInput) els.halfScriptInput.value = content;
       const meta = extractUserScriptMeta(content);
       if (meta) {
         if (!els.recipeName.value.trim() && meta.name) els.recipeName.value = meta.name;
@@ -725,7 +922,10 @@ for (const row of autodom.data) {
   });
 
   // Navigation & Top Bar Events
-  els.btnNewTab.addEventListener('click', () => api.newTab());
+  els.btnNewTab.addEventListener('click', () => {
+    switchDrawerPanel('inspect');
+    api.newTab();
+  });
   els.btnBack.addEventListener('click', () => api.goBack());
   els.btnForward.addEventListener('click', () => api.goForward());
   els.btnReload.addEventListener('click', () => api.reload());
@@ -738,7 +938,13 @@ for (const row of autodom.data) {
 
   els.btnInspect.addEventListener('click', async () => {
     await api.inspectPage({ showXRay: true });
-    if (!shellState?.drawerOpen) await api.setDrawerOpen(true);
+    if (!shellState?.drawerOpen) {
+      if (window.innerWidth < 768) {
+        await setDrawerSnap('half', true);
+      } else {
+        await api.setDrawerOpen(true);
+      }
+    }
     switchDrawerPanel('inspect');
     showToast('Page schema extracted');
   });
@@ -758,17 +964,37 @@ for (const row of autodom.data) {
 
   els.btnKillSwitch.addEventListener('click', () => api.stopAll());
   els.btnToggleDrawer.addEventListener('click', () => {
-    api.setDrawerOpen(!shellState?.drawerOpen);
+    const nextOpen = !shellState?.drawerOpen;
+    if (window.innerWidth < 768 && nextOpen) {
+      setDrawerSnap(currentSheetSnap || 'half', true);
+    } else {
+      api.setDrawerOpen(nextOpen, undefined, currentSheetSnap);
+    }
   });
 
-  els.btnDesktopMode.addEventListener('click', async () => {
-    if (!api.toggleDesktopMode) return;
-    const isDesktop = await api.toggleDesktopMode();
-    showToast(isDesktop ? 'Desktop mode enabled' : 'Mobile mode enabled');
-  });
+  const applyViewportChoice = async (wantDesktop) => {
+    if (api.setDesktopMode) {
+      const isDesktop = await api.setDesktopMode(wantDesktop);
+      showToast(isDesktop ? 'Desktop Viewport mode enabled' : 'Fit Mobile mode enabled');
+    } else if (api.toggleDesktopMode) {
+      const isDesktop = await api.toggleDesktopMode();
+      showToast(isDesktop ? 'Desktop Viewport mode enabled' : 'Fit Mobile mode enabled');
+    }
+  };
+
+  if (els.btnFitMobile) {
+    els.btnFitMobile.addEventListener('click', () => applyViewportChoice(false));
+  }
+  els.btnDesktopMode.addEventListener('click', () => applyViewportChoice(true));
 
   els.btnPasswords.addEventListener('click', async () => {
-    if (!shellState?.drawerOpen) await api.setDrawerOpen(true);
+    if (!shellState?.drawerOpen) {
+      if (window.innerWidth < 768) {
+        await setDrawerSnap('half', true);
+      } else {
+        await api.setDrawerOpen(true);
+      }
+    }
     switchDrawerPanel('logins');
     try {
       if (shellState?.activeTab?.url) {
@@ -839,10 +1065,41 @@ for (const row of autodom.data) {
 
   // Script & Dry-Run Actions
   els.dataInput.addEventListener('input', updateDataPreview);
+  els.scriptInput.addEventListener('input', () => {
+    if (els.halfScriptInput && els.halfScriptInput.value !== els.scriptInput.value) {
+      els.halfScriptInput.value = els.scriptInput.value;
+    }
+  });
+  if (els.halfScriptInput) {
+    els.halfScriptInput.addEventListener('input', () => {
+      if (els.scriptInput.value !== els.halfScriptInput.value) {
+        els.scriptInput.value = els.halfScriptInput.value;
+      }
+    });
+  }
+
+  if (els.btnHalfInspect) {
+    els.btnHalfInspect.addEventListener('click', () => els.btnInspect.click());
+  }
+  if (els.btnHalfCopyBlueprint) {
+    els.btnHalfCopyBlueprint.addEventListener('click', () => els.btnCopyPrompt.click());
+  }
+  if (els.btnHalfDryRun) {
+    els.btnHalfDryRun.addEventListener('click', () => els.btnDryRun.click());
+  }
+  if (els.btnHalfRun) {
+    els.btnHalfRun.addEventListener('click', async () => {
+      els.btnRunJob.click();
+      if (window.innerWidth < 768 && els.scriptInput.value.trim()) {
+        await setDrawerSnap('peek', true);
+      }
+    });
+  }
 
   async function loadPreset(kind) {
     const preset = await api.getDemoPreset(kind);
     els.scriptInput.value = preset.script;
+    if (els.halfScriptInput) els.halfScriptInput.value = preset.script;
     els.dataInput.value = preset.rawData;
     els.chkSubmitGuard.checked = preset.submitGuard;
     els.selScopeMode.value = preset.scopeMode;
@@ -982,7 +1239,9 @@ for (const row of autodom.data) {
     } else if (channel === 'autodom:job-updated') {
       renderJob(data);
     } else if (channel === 'autodom:xray-selected') {
-      switchDrawerPanel('inspect');
+      if (window.innerWidth >= 768 || (shellState?.drawerOpen && currentSheetSnap === 'full')) {
+        switchDrawerPanel('inspect');
+      }
       const cards = els.fieldsList.querySelectorAll('.item-card');
       cards.forEach((c) => {
         const match = c.dataset.selector === data.selector;

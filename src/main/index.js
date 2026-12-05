@@ -29,6 +29,7 @@ const DISTILLER_SOURCE = fs.readFileSync(path.join(__dirname, '../core/distiller
 const RUNTIME_SOURCE = fs.readFileSync(path.join(__dirname, '../core/runtime-bridge.js'), 'utf8');
 const OVERLAY_SOURCE = fs.readFileSync(path.join(__dirname, '../core/overlay.js'), 'utf8');
 const AUTOFILL_SOURCE = fs.readFileSync(path.join(__dirname, '../core/autofill.js'), 'utf8');
+const VIEWPORT_FIT_SOURCE = fs.readFileSync(path.join(__dirname, '../core/viewport-fit.js'), 'utf8');
 
 const MOBILE_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -36,6 +37,7 @@ let DESKTOP_UA =
   'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 let chromeHeight = 86;
+let bottomInset = 0;
 
 let mainWindow = null;
 let demoServer = null;
@@ -48,6 +50,7 @@ let tabOrder = [];
 let activeTabId = null;
 let drawerOpen = true;
 let drawerWidth = 450;
+let drawerSnap = 'half';
 let pendingSaveCredential = null;
 
 function normalizeNavigationUrl(rawInput, homeUrl) {
@@ -97,6 +100,7 @@ function getShellState() {
     homeUrl: demoServer ? demoServer.baseUrl : '',
     drawerOpen,
     drawerWidth,
+    drawerSnap,
     activeTabId,
     tabs: tabSummaries,
     activeTab: activeTab
@@ -129,21 +133,59 @@ function emitStateUpdate() {
 function layoutActiveTab() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const [width, height] = mainWindow.getContentSize();
-  const rightMargin = drawerOpen ? drawerWidth : 0;
+  const isMobile = width < 768;
+  const rightMargin = !isMobile && drawerOpen ? drawerWidth : 0;
+  const bottomMargin = isMobile ? bottomInset : 0;
   const bounds = {
     x: 0,
     y: chromeHeight,
-    width: Math.max(220, width - rightMargin),
-    height: Math.max(200, height - chromeHeight),
+    width: Math.max(120, width - rightMargin),
+    height: Math.max(0, height - chromeHeight - bottomMargin),
   };
 
   for (const tab of tabs.values()) {
     if (tab.id === activeTabId) {
-      tab.view.setVisible(true);
-      tab.view.setBounds(bounds);
+      if (bounds.height < 24) {
+        tab.view.setVisible(false);
+      } else {
+        tab.view.setVisible(true);
+        tab.view.setBounds(bounds);
+      }
     } else {
       tab.view.setVisible(false);
     }
+  }
+}
+
+async function applyViewportMode(tab) {
+  if (!tab || tab.view.webContents.isDestroyed()) return;
+  const wc = tab.view.webContents;
+  const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+  try {
+    if (!tab.desktopMode) {
+      await wc.executeJavaScript(`
+        (() => {
+          if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
+          return globalThis.__AutoDomViewportFit.applyFitMobile(document);
+        })();
+      `);
+    } else if (winWidth < 768) {
+      await wc.executeJavaScript(`
+        (() => {
+          if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
+          return globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
+        })();
+      `);
+    } else {
+      await wc.executeJavaScript(`
+        (() => {
+          if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
+          return globalThis.__AutoDomViewportFit.removeFitMobile(document);
+        })();
+      `);
+    }
+  } catch {
+    // ignore mid-navigation
   }
 }
 
@@ -651,6 +693,10 @@ function createTab(initialUrl, makeActive = true) {
     emitStateUpdate();
   });
 
+  wc.on('dom-ready', () => {
+    applyViewportMode(tab);
+  });
+
   wc.on('did-finish-load', async () => {
     tab.isLoading = false;
     tab.url = wc.getURL();
@@ -658,6 +704,7 @@ function createTab(initialUrl, makeActive = true) {
     if (tab.executingJob) {
       tab.reloadedDuringRun = true;
     }
+    await applyViewportMode(tab);
     emitStateUpdate();
 
     // Attach login capture & autofill prompt for password forms
@@ -819,11 +866,26 @@ function registerIpcHandlers() {
   ipcMain.handle('shell:get-state', () => getShellState());
   ipcMain.handle('shell:set-chrome-height', (_e, h) => {
     const num = Math.round(Number(h) || 86);
-    if (num >= 70 && num <= 240 && num !== chromeHeight) {
+    if (num >= 44 && num <= 320 && num !== chromeHeight) {
       chromeHeight = num;
       layoutActiveTab();
     }
     return chromeHeight;
+  });
+  ipcMain.handle('shell:set-layout-insets', (_e, insets = {}) => {
+    const nextTop = Math.round(Number(insets.top ?? chromeHeight));
+    const nextBottom = Math.round(Number(insets.bottom ?? 0));
+    let changed = false;
+    if (nextTop >= 44 && nextTop <= 360 && nextTop !== chromeHeight) {
+      chromeHeight = nextTop;
+      changed = true;
+    }
+    if (nextBottom >= 0 && nextBottom <= 1400 && nextBottom !== bottomInset) {
+      bottomInset = nextBottom;
+      changed = true;
+    }
+    if (changed) layoutActiveTab();
+    return { chromeHeight, bottomInset };
   });
   ipcMain.handle('shell:toggle-desktop-mode', () => {
     const tab = tabs.get(activeTabId);
@@ -832,6 +894,20 @@ function registerIpcHandlers() {
     tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
     tab.view.webContents.reload();
     emitStateUpdate();
+    return tab.desktopMode;
+  });
+  ipcMain.handle('shell:set-desktop-mode', (_e, wantDesktop) => {
+    const tab = tabs.get(activeTabId);
+    if (!tab) return false;
+    const nextDesktop = Boolean(wantDesktop);
+    if (tab.desktopMode !== nextDesktop) {
+      tab.desktopMode = nextDesktop;
+      tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
+      tab.view.webContents.reload();
+      emitStateUpdate();
+    } else {
+      applyViewportMode(tab);
+    }
     return tab.desktopMode;
   });
   ipcMain.handle('shell:new-tab', (_e, url) => {
@@ -862,12 +938,13 @@ function registerIpcHandlers() {
     const tab = tabs.get(activeTabId);
     if (tab) tab.view.webContents.reload();
   });
-  ipcMain.handle('shell:set-drawer', (_e, { open, width }) => {
+  ipcMain.handle('shell:set-drawer', (_e, { open, width, snap }) => {
     if (open !== undefined) drawerOpen = Boolean(open);
     if (width && Number(width) >= 320 && Number(width) <= 720) drawerWidth = Number(width);
+    if (snap && ['peek', 'half', 'full'].includes(snap)) drawerSnap = snap;
     layoutActiveTab();
     emitStateUpdate();
-    return { drawerOpen, drawerWidth };
+    return { drawerOpen, drawerWidth, drawerSnap };
   });
 
   ipcMain.handle('autodom:inspect', (_e, opts) => inspectTab(activeTabId, opts));
@@ -1125,6 +1202,8 @@ function registerIpcHandlers() {
       }
     } else if (action === 'xraySelect') {
       sendToShell('autodom:xray-selected', payload);
+    } else if (action === 'copyText') {
+      clipboard.writeText(String(payload?.text || ''));
     } else if (action === 'pauseJob') {
       if (tab.activeJobId) {
         try {
@@ -1273,8 +1352,8 @@ async function createAppWindow() {
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
-    minWidth: 960,
-    minHeight: 640,
+    minWidth: 320,
+    minHeight: 480,
     show: process.env.AUTODOM_HEADLESS !== '1',
     title: 'AutoDOM Browser',
     backgroundColor: '#ffffff',

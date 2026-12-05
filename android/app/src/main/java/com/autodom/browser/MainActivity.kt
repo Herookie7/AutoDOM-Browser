@@ -55,7 +55,7 @@ class MainActivity : Activity() {
     )
 
     private val uiHandler = Handler(Looper.getMainLooper())
-    private lateinit var rootContainer: LinearLayout
+    private lateinit var rootContainer: FrameLayout
     private lateinit var shellWebView: WebView
     private lateinit var pageContainer: FrameLayout
 
@@ -68,6 +68,7 @@ class MainActivity : Activity() {
     private lateinit var runtimeSource: String
     private lateinit var overlaySource: String
     private lateinit var autofillSource: String
+    private lateinit var viewportFitSource: String
 
     private lateinit var mobileUa: String
     private val desktopUa =
@@ -77,7 +78,9 @@ class MainActivity : Activity() {
     private val tabOrder = mutableListOf<String>()
     private var activeTabId: String? = null
     private var drawerOpen = false
-    private var chromeHeightDp = 92
+    private var drawerSnap = "half"
+    private var chromeHeightDp = 96
+    private var bottomInsetDp = 56
     private var pendingSaveCredential: JSONObject? = null
 
     private val evalCallbacks = ConcurrentHashMap<Int, (Boolean, String, String) -> Unit>()
@@ -99,6 +102,7 @@ class MainActivity : Activity() {
         runtimeSource = readAsset("autodom/core/runtime-bridge.js")
         overlaySource = readAsset("autodom/core/overlay.js")
         autofillSource = readAsset("autodom/core/autofill.js")
+        viewportFitSource = readAsset("autodom/core/viewport-fit.js")
         mobileUa = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
 
         jobStore = AndroidJobStore(this)
@@ -106,8 +110,7 @@ class MainActivity : Activity() {
         vaultStore = AndroidVaultStore(this)
         demoServer = LocalDemoServer().also { it.start() }
 
-        rootContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#F5F6F8"))
         }
 
@@ -139,11 +142,11 @@ class MainActivity : Activity() {
 
         rootContainer.addView(
             shellWebView,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
         rootContainer.addView(
             pageContainer,
-            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
         setContentView(rootContainer)
@@ -236,20 +239,22 @@ class MainActivity : Activity() {
         tab.webView.setInitialScale(0)
     }
 
-    private fun injectDesktopViewportIfEnabled(tab: TabState) {
-        if (!tab.desktopMode) return
-        val js = """
-          (() => {
-            if (!document.head) return;
-            let meta = document.querySelector('meta[name="viewport"]');
-            if (!meta) {
-              meta = document.createElement('meta');
-              meta.name = 'viewport';
-              document.head.appendChild(meta);
-            }
-            meta.setAttribute('content', 'width=1280');
-          })();
-        """.trimIndent()
+    private fun applyViewportMode(tab: TabState) {
+        val js = if (tab.desktopMode) {
+            """
+            (() => {
+              if (!globalThis.__AutoDomViewportFit) { $viewportFitSource }
+              return globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
+            })();
+            """.trimIndent()
+        } else {
+            """
+            (() => {
+              if (!globalThis.__AutoDomViewportFit) { $viewportFitSource }
+              return globalThis.__AutoDomViewportFit.applyFitMobile(document);
+            })();
+            """.trimIndent()
+        }
         uiHandler.post { tab.webView.evaluateJavascript(js, null) }
     }
 
@@ -274,25 +279,20 @@ class MainActivity : Activity() {
     private fun updateLayoutBounds() {
         val density = resources.displayMetrics.density
         val topPx = Math.round(chromeHeightDp * density)
+        val bottomPx = Math.round(bottomInsetDp * density)
+        val rootH = rootContainer.height
+        val hidePage = (drawerOpen && drawerSnap == "full") ||
+            (rootH > 0 && (rootH - topPx - bottomPx) < Math.round(48 * density))
 
-        if (drawerOpen) {
-            shellWebView.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            pageContainer.visibility = View.GONE
-        } else {
-            shellWebView.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                topPx
-            )
-            pageContainer.visibility = View.VISIBLE
-            pageContainer.layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
+        val lp = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        ).apply {
+            topMargin = topPx
+            bottomMargin = bottomPx
         }
+        pageContainer.layoutParams = lp
+        pageContainer.visibility = if (hidePage) View.GONE else View.VISIBLE
 
         for (tab in tabs.values) {
             tab.webView.visibility = if (tab.id == activeTabId) View.VISIBLE else View.GONE
@@ -339,7 +339,7 @@ class MainActivity : Activity() {
 
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
-                injectDesktopViewportIfEnabled(tab)
+                applyViewportMode(tab)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -347,7 +347,7 @@ class MainActivity : Activity() {
                 if (url != null) tab.url = url
                 tab.title = view?.title?.takeIf { it.isNotBlank() } ?: tab.url
                 if (tab.executingJob) tab.reloadedDuringRun = true
-                injectDesktopViewportIfEnabled(tab)
+                applyViewportMode(tab)
                 emitStateUpdate()
 
                 setupAutofillForTab(tab)
@@ -877,6 +877,7 @@ class MainActivity : Activity() {
             put("homeUrl", demoServer.baseUrl)
             put("drawerOpen", drawerOpen)
             put("drawerWidth", 450)
+            put("drawerSnap", drawerSnap)
             put("activeTabId", activeTabId)
             put("tabs", tabsArr)
             if (activeTab != null) {
@@ -938,10 +939,24 @@ class MainActivity : Activity() {
     inner class ShellHostBridge {
         @JavascriptInterface
         fun updateChromeHeight(heightCss: Int) {
-            if (heightCss in 40..320 && heightCss != chromeHeightDp) {
+            if (heightCss in 40..360 && heightCss != chromeHeightDp) {
                 chromeHeightDp = heightCss
                 uiHandler.post { updateLayoutBounds() }
             }
+        }
+
+        @JavascriptInterface
+        fun updateViewportInsets(topCss: Int, bottomCss: Int) {
+            var changed = false
+            if (topCss in 40..360 && topCss != chromeHeightDp) {
+                chromeHeightDp = topCss
+                changed = true
+            }
+            if (bottomCss in 0..1600 && bottomCss != bottomInsetDp) {
+                bottomInsetDp = bottomCss
+                changed = true
+            }
+            if (changed) uiHandler.post { updateLayoutBounds() }
         }
 
         @JavascriptInterface
@@ -996,12 +1011,40 @@ class MainActivity : Activity() {
                                 resolveShellRequest(reqId, null, tab.desktopMode.toString())
                             }
                         }
+                        "shell:set-desktop-mode" -> {
+                            val wantDesktop = JSONObject("{\"v\":${payload ?: "false"}}").optBoolean("v", false)
+                            val tab = activeTabId?.let { tabs[it] }
+                            if (tab == null) {
+                                resolveShellRequest(reqId, null, "false")
+                            } else {
+                                if (tab.desktopMode != wantDesktop) {
+                                    tab.desktopMode = wantDesktop
+                                    applyPageWebSettings(tab)
+                                    tab.webView.reload()
+                                    emitStateUpdate()
+                                } else {
+                                    applyViewportMode(tab)
+                                }
+                                resolveShellRequest(reqId, null, tab.desktopMode.toString())
+                            }
+                        }
                         "shell:set-drawer" -> {
                             val obj = JSONObject(payload ?: "{}")
                             if (obj.has("open")) drawerOpen = obj.optBoolean("open")
+                            if (obj.has("snap")) {
+                                val nextSnap = obj.optString("snap", drawerSnap)
+                                if (nextSnap in listOf("peek", "half", "full")) drawerSnap = nextSnap
+                            }
                             updateLayoutBounds()
                             emitStateUpdate()
-                            resolveShellRequest(reqId, null, JSONObject().put("drawerOpen", drawerOpen).toString())
+                            resolveShellRequest(
+                                reqId,
+                                null,
+                                JSONObject()
+                                    .put("drawerOpen", drawerOpen)
+                                    .put("drawerSnap", drawerSnap)
+                                    .toString()
+                            )
                         }
                         "autodom:inspect" -> {
                             val obj = JSONObject(payload ?: "{}")
@@ -1384,10 +1427,15 @@ class MainActivity : Activity() {
                         resolvePageRpc(tab.webView, rpcId, null, JSONObject.quote("proceed"))
                     }
                     "xraySelect" -> {
-                        drawerOpen = true
-                        updateLayoutBounds()
-                        emitStateUpdate()
                         sendToShell("autodom:xray-selected", payload)
+                    }
+                    "copyText" -> {
+                        val txt = payload.optString("text", "")
+                        if (txt.isNotEmpty()) {
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("AutoDOM", txt))
+                            sendToShell("autodom:toast", JSONObject().put("message", "Copied selector"))
+                        }
                     }
                     "pauseJob" -> {
                         val jobId = tab.activeJobId ?: return@post

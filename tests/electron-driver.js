@@ -341,22 +341,259 @@ async function runElectronSelfTest(ctx) {
   );
   assert.deepEqual(filledFields, { u: 'prof.sharma', p: 'AutoDom#99' });
 
-  // Test Desktop Mode Toggle
-  console.log('[E2E] 9. Testing Desktop Mode toggle...');
-  const desktopBefore = Boolean(loginTab.desktopMode);
-  await mainWindow.webContents.executeJavaScript(`
-    document.getElementById('btn-desktop-mode').click();
-  `);
+  // Test Fit Mobile vs Desktop Viewport Toggle & Mobile Responsive 360x800 + 412x915
+  console.log('[E2E] 9. Testing Fit Mobile vs Desktop Viewport toggle & 360x800 / 412x915 mobile UI...');
+  const mobileTab = createTab(`${demoServer.baseUrl}/portal/marks`, true);
+  await waitFor(() => !mobileTab.isLoading && mobileTab.url.includes('/portal/marks'), 10000, 80, 'marks portal load for mobile check');
+
+  async function resizeAndSync(w, h) {
+    mainWindow.setContentSize(w, h);
+    await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `window.innerWidth === ${w} && window.innerHeight === ${h}`
+        ),
+      5000,
+      50,
+      `viewport resize ${w}x${h}`
+    );
+    await new Promise((r) => setTimeout(r, 150));
+  }
+
+  await resizeAndSync(360, 800);
+
+  // Switch explicitly to Fit Mobile mode
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-fit-mobile').click();`);
   await waitFor(
-    () => Boolean(loginTab.desktopMode) !== desktopBefore && !loginTab.isLoading,
+    () => mobileTab.desktopMode === false && !mobileTab.isLoading,
     10000,
     80,
-    'desktopMode toggled'
+    'Fit Mobile mode enabled'
   );
+
+  // Wait for Fit Mobile CSS injection & confirm zero horizontal overflow on portal page + intact table selector
+  await waitFor(
+    () => mobileTab.view.webContents.executeJavaScript(`Boolean(document.getElementById('__autodom-mobile-fit'))`),
+    5000,
+    50,
+    '__autodom-mobile-fit injected'
+  );
+  const mobilePageFit = await mobileTab.view.webContents.executeJavaScript(`
+    ({
+      hasStyle: Boolean(document.getElementById('__autodom-mobile-fit')),
+      scrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      cellSelectorWorks: Boolean(document.querySelector('#marks-table tbody tr td')),
+      viewportContent: document.querySelector('meta[name="viewport"]')?.getAttribute('content'),
+    })
+  `);
+  assert.equal(mobilePageFit.hasStyle, true);
+  assert.equal(mobilePageFit.cellSelectorWorks, true);
+  assert.ok(
+    mobilePageFit.scrollWidth <= mobilePageFit.innerWidth,
+    `Expected Fit Mobile page scrollWidth (${mobilePageFit.scrollWidth}) <= innerWidth (${mobilePageFit.innerWidth})`
+  );
+  assert.match(mobilePageFit.viewportContent || '', /width=device-width/);
+
+  // Verify Shell UI at 360x800: closed drawer -> thumb bar & >=44x44px touch targets & zero horizontal overflow
+  await mainWindow.webContents.executeJavaScript(`
+    if (!document.getElementById('automation-drawer').classList.contains('collapsed')) {
+      document.getElementById('btn-sheet-close').click();
+    }
+  `);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`document.getElementById('automation-drawer').classList.contains('collapsed')`),
+    4000,
+    50,
+    'mobile sheet collapsed'
+  );
+
+  const shell360 = await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const ids = [
+        'btn-fit-mobile', 'btn-desktop-mode', 'btn-reload', 'btn-home', 'btn-passwords',
+        'btn-back', 'btn-forward', 'btn-inspect', 'btn-kill-switch', 'btn-toggle-drawer', 'btn-new-tab'
+      ];
+      const rects = ids.map((id) => {
+        const r = document.getElementById(id).getBoundingClientRect();
+        return { id, w: Math.round(r.width), h: Math.round(r.height), right: Math.round(r.right) };
+      });
+      return {
+        innerWidth: window.innerWidth,
+        scrollWidth: document.documentElement.scrollWidth,
+        thumbBarHidden: document.getElementById('mobile-thumb-bar').classList.contains('hidden'),
+        fitActive: document.getElementById('btn-fit-mobile').classList.contains('is-active'),
+        rects,
+      };
+    })()
+  `);
+  assert.equal(shell360.fitActive, true);
+  assert.equal(shell360.thumbBarHidden, false);
+  assert.ok(shell360.scrollWidth <= shell360.innerWidth, `Shell 360 overflow: ${shell360.scrollWidth} > ${shell360.innerWidth}`);
+  for (const b of shell360.rects) {
+    assert.ok(b.w >= 44 && b.h >= 44, `Touch target ${b.id} too small at 360x800: ${b.w}x${b.h}`);
+    assert.ok(b.right <= 360, `Button ${b.id} clips past 360px: right=${b.right}`);
+  }
+
+  // Test 3-Snap Bottom Sheet at 360x800: Half (45%), Peek (12%), Full (88%)
+  await mainWindow.webContents.executeJavaScript(`
+    document.querySelector('.dtab[data-panel="inspect"]').click();
+    document.getElementById('btn-toggle-drawer').click();
+  `);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`!document.getElementById('automation-drawer').classList.contains('collapsed')`),
+    4000,
+    50,
+    'mobile sheet open at half'
+  );
+  await new Promise((r) => setTimeout(r, 260));
+
+  const halfState = await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const dr = document.getElementById('automation-drawer');
+      const r = dr.getBoundingClientRect();
+      const quick = document.getElementById('mobile-half-quick');
+      const snapRects = Array.from(document.querySelectorAll('.snap-pill, #btn-peek-stop, #btn-sheet-close')).map((el) => {
+        const br = el.getBoundingClientRect();
+        return { txt: el.textContent.trim(), w: Math.round(br.width), h: Math.round(br.height), right: Math.round(br.right) };
+      });
+      return {
+        snap: dr.dataset.snap,
+        h: Math.round(r.height),
+        quickVisible: window.getComputedStyle(quick).display !== 'none',
+        hasPasteBox: window.getComputedStyle(document.getElementById('half-script-input')).display !== 'none',
+        hasCopyBlueprint: window.getComputedStyle(document.getElementById('btn-half-copy-blueprint')).display !== 'none',
+        snapRects,
+      };
+    })()
+  `);
+  assert.equal(halfState.snap, 'half');
+  assert.ok(halfState.h >= 300 && halfState.h <= 410, `Expected Half ~45% (360px), got ${halfState.h}px`);
+  assert.equal(halfState.quickVisible, true);
+  assert.equal(halfState.hasPasteBox, true);
+  assert.equal(halfState.hasCopyBlueprint, true);
+  assert.ok(mobileTab.view.getBounds().height >= 200, `Target form page above Half sheet too small: ${mobileTab.view.getBounds().height}`);
+  for (const sb of halfState.snapRects) {
+    assert.ok(sb.w >= 44 && sb.h >= 44, `Sheet button "${sb.txt}" too small: ${sb.w}x${sb.h}`);
+    assert.ok(sb.right <= 360, `Sheet button "${sb.txt}" clips past 360px: right=${sb.right}`);
+  }
+
+  // Snap to Peek (12%)
+  await mainWindow.webContents.executeJavaScript(`document.querySelector('.snap-pill[data-snap="peek"]').click();`);
+  const peekState = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const dr = document.getElementById('automation-drawer');
+          const h = Math.round(dr.getBoundingClientRect().height);
+          if (dr.dataset.snap !== 'peek' || h > 115) return null;
+          return {
+            snap: dr.dataset.snap,
+            h,
+            headerHidden: window.getComputedStyle(document.querySelector('.drawer-header')).display === 'none',
+            peekBarVisible: window.getComputedStyle(document.getElementById('sheet-peek-bar')).display !== 'none',
+            stopVisible: window.getComputedStyle(document.getElementById('btn-peek-stop')).display !== 'none',
+          };
+        })()
+      `),
+    4000,
+    50,
+    'Peek snap ~12% (~96px)'
+  );
+  assert.equal(peekState.snap, 'peek');
+  assert.ok(peekState.h <= 115, `Expected Peek ~12% (~96px), got ${peekState.h}px`);
+  assert.equal(peekState.headerHidden, true);
+  assert.equal(peekState.peekBarVisible, true);
+  assert.equal(peekState.stopVisible, true);
+
+  // Snap to Full (88%)
+  await mainWindow.webContents.executeJavaScript(`document.querySelector('.snap-pill[data-snap="full"]').click();`);
+  const fullState = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const dr = document.getElementById('automation-drawer');
+          const h = Math.round(dr.getBoundingClientRect().height);
+          if (dr.dataset.snap !== 'full' || h < 660) return null;
+          return {
+            snap: dr.dataset.snap,
+            h,
+            tabsVisible: window.getComputedStyle(document.querySelector('.drawer-header')).display !== 'none',
+          };
+        })()
+      `),
+    4000,
+    50,
+    'Full snap ~88% (~704px)'
+  );
+  assert.equal(fullState.snap, 'full');
+  assert.ok(fullState.h >= 660, `Expected Full ~88% (~704px), got ${fullState.h}px`);
+  assert.equal(fullState.tabsVisible, true);
+
+  // Snap back to Half & test Tap-to-Inspect X-Ray floating pill on page
+  await mainWindow.webContents.executeJavaScript(`document.querySelector('.snap-pill[data-snap="half"]').click();`);
+  await new Promise((r) => setTimeout(r, 200));
+  await inspectTab(mobileTab.id, { showXRay: true });
+  const tappedPill = await mobileTab.view.webContents.executeJavaScript(`
+    (() => {
+      const host = document.getElementById('__autodom-host');
+      const box = host.shadowRoot.querySelector('#xray-layer .xray-box');
+      if (!box) return null;
+      box.click();
+      const pill = host.shadowRoot.getElementById('xray-selection-pill');
+      const copyBtn = pill ? pill.querySelector('.xray-pill-btn.primary') : null;
+      const pillRect = pill ? pill.getBoundingClientRect() : null;
+      const btnRect = copyBtn ? copyBtn.getBoundingClientRect() : null;
+      return {
+        selected: box.classList.contains('is-selected'),
+        label: host.shadowRoot.getElementById('xray-pill-label')?.textContent || '',
+        selector: host.shadowRoot.getElementById('xray-pill-selector')?.textContent || '',
+        pillRight: pillRect ? Math.round(pillRect.right) : 999,
+        copyW: btnRect ? Math.round(btnRect.width) : 0,
+        copyH: btnRect ? Math.round(btnRect.height) : 0,
+      };
+    })()
+  `);
+  assert.ok(tappedPill);
+  assert.equal(tappedPill.selected, true);
+  assert.ok(tappedPill.selector.length > 0 && tappedPill.label.length > 0);
+  assert.ok(tappedPill.pillRight <= 360, `Tap-to-Inspect pill clipped past 360px: right=${tappedPill.pillRight}`);
+  assert.ok(tappedPill.copyW >= 44 && tappedPill.copyH >= 44, `X-Ray pill button too small: ${tappedPill.copyW}x${tappedPill.copyH}`);
+
+  // Switch to 412x915 mobile viewport and verify zero overflow + Desktop Viewport toggle
+  console.log('[E2E] 10. Verifying 412x915 viewport + Desktop Viewport switch...');
+  await resizeAndSync(412, 915);
+  const check412 = await mainWindow.webContents.executeJavaScript(`
+    ({
+      w: window.innerWidth,
+      scrollW: document.documentElement.scrollWidth,
+      drawerH: Math.round(document.getElementById('automation-drawer').getBoundingClientRect().height),
+    })
+  `);
+  assert.equal(check412.w, 412);
+  assert.ok(check412.scrollW <= 412);
+  assert.ok(check412.drawerH >= 360 && check412.drawerH <= 460);
+
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-desktop-mode').click();`);
+  await waitFor(
+    () => mobileTab.desktopMode === true && !mobileTab.isLoading,
+    10000,
+    80,
+    'Desktop Viewport mode enabled'
+  );
+  const desktopPageMeta = await mobileTab.view.webContents.executeJavaScript(`
+    ({
+      hasMobileStyle: Boolean(document.getElementById('__autodom-mobile-fit')),
+      viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content'),
+    })
+  `);
+  assert.equal(desktopPageMeta.hasMobileStyle, false);
+  assert.equal(desktopPageMeta.viewport, 'width=1280');
+
   const desktopActiveClass = await mainWindow.webContents.executeJavaScript(`
     document.getElementById('btn-desktop-mode').classList.contains('is-active')
   `);
-  assert.equal(desktopActiveClass, Boolean(loginTab.desktopMode));
+  assert.equal(desktopActiveClass, true);
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 

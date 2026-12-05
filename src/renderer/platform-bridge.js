@@ -1,20 +1,65 @@
 (function () {
   'use strict';
 
-  function bindChromeObserver(reportFn) {
+  function measureShellInsets() {
+    const hdr = document.querySelector('.chrome-header');
+    const drawer = document.getElementById('automation-drawer');
+    const thumbBar = document.getElementById('mobile-thumb-bar');
+    const isMobile = window.innerWidth < 768;
+
+    const top = hdr ? Math.ceil(hdr.getBoundingClientRect().height) : 86;
+    let bottom = 0;
+
+    if (isMobile) {
+      const drawerVisible = drawer && !drawer.classList.contains('collapsed');
+      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden');
+      if (drawerVisible) {
+        bottom = Math.ceil(drawer.getBoundingClientRect().height);
+      } else if (thumbVisible) {
+        bottom = Math.ceil(thumbBar.getBoundingClientRect().height);
+      }
+    }
+
+    return {
+      top: Math.max(0, top),
+      bottom: Math.max(0, bottom),
+      isMobile,
+    };
+  }
+
+  function bindLayoutObserver(reportFn) {
     const install = () => {
       const hdr = document.querySelector('.chrome-header');
-      if (!hdr) return;
+      const drawer = document.getElementById('automation-drawer');
+      const thumbBar = document.getElementById('mobile-thumb-bar');
+      let lastKey = '';
+
       const push = () => {
-        const h = Math.ceil(hdr.getBoundingClientRect().height);
-        if (h > 0) reportFn(h);
+        const insets = measureShellInsets();
+        const key = `${insets.top}:${insets.bottom}:${insets.isMobile}`;
+        if (key !== lastKey) {
+          lastKey = key;
+          reportFn(insets);
+        }
       };
+
       push();
       if (typeof ResizeObserver === 'function') {
         const ro = new ResizeObserver(push);
-        ro.observe(hdr);
+        if (hdr) ro.observe(hdr);
+        if (drawer) ro.observe(drawer);
+        if (thumbBar) ro.observe(thumbBar);
+      }
+      if (typeof MutationObserver === 'function') {
+        const mo = new MutationObserver(push);
+        if (drawer) mo.observe(drawer, { attributes: true, attributeFilter: ['class', 'style', 'data-snap'] });
+        if (thumbBar) mo.observe(thumbBar, { attributes: true, attributeFilter: ['class'] });
       }
       window.addEventListener('resize', push);
+      window.__autodomForcePushInsets = () => {
+        lastKey = '';
+        push();
+      };
     };
     if (document.readyState === 'loading') {
       window.addEventListener('DOMContentLoaded', install);
@@ -68,12 +113,14 @@
       });
     }
 
-    const reportChromeHeight = (h) => {
-      if (typeof host.updateChromeHeight === 'function') {
-        host.updateChromeHeight(h);
+    const reportInsets = (insets) => {
+      if (typeof host.updateViewportInsets === 'function') {
+        host.updateViewportInsets(insets.top, insets.bottom);
+      } else if (typeof host.updateChromeHeight === 'function') {
+        host.updateChromeHeight(insets.top);
       }
     };
-    bindChromeObserver(reportChromeHeight);
+    bindLayoutObserver(reportInsets);
 
     return {
       platform: 'android',
@@ -81,8 +128,7 @@
       getState: async () => {
         const state = await invoke('shell:get-state');
         lastShellState = state;
-        const hdr = document.querySelector('.chrome-header');
-        if (hdr) reportChromeHeight(Math.ceil(hdr.getBoundingClientRect().height));
+        reportInsets(measureShellInsets());
         return state;
       },
       newTab: (url) => invoke('shell:new-tab', url),
@@ -90,7 +136,7 @@
       switchTab: (tabId) => invoke('shell:switch-tab', tabId),
       navigate: async (url) => {
         await invoke('shell:navigate', url);
-        if (window.innerWidth <= 780) {
+        if (window.innerWidth < 768) {
           await invoke('shell:set-drawer', { open: false });
         }
       },
@@ -98,13 +144,21 @@
       goForward: () => invoke('shell:go-forward'),
       reload: () => invoke('shell:reload'),
       toggleDesktopMode: () => invoke('shell:toggle-desktop-mode'),
-      setDrawerOpen: (open, width) => invoke('shell:set-drawer', { open, width }),
+      setDesktopMode: (desktop) => invoke('shell:set-desktop-mode', Boolean(desktop)),
+      setDrawerOpen: (open, width, snap) => invoke('shell:set-drawer', { open, width, snap }),
+      setLayoutInsets: (insets) => {
+        reportInsets(insets);
+        return Promise.resolve(true);
+      },
 
       inspectPage: (opts) => invoke('autodom:inspect', opts),
       toggleXRay: (show) => invoke('autodom:toggle-xray', show),
       flashField: async (selector, frameIndex) => {
-        if (window.innerWidth <= 780) {
-          await invoke('shell:set-drawer', { open: false });
+        if (window.innerWidth < 768) {
+          const curSnap = lastShellState && lastShellState.drawerSnap;
+          if (!curSnap || curSnap === 'full') {
+            await invoke('shell:set-drawer', { open: true, snap: 'half' });
+          }
         }
         return invoke('autodom:flash-field', { selector, frameIndex });
       },
@@ -121,8 +175,8 @@
 
       runDryRun: async (payload) => {
         const res = await invoke('autodom:dry-run', payload);
-        if (window.innerWidth <= 780 && res && res.ok) {
-          setTimeout(() => invoke('shell:set-drawer', { open: false }), 250);
+        if (window.innerWidth < 768 && res && res.ok) {
+          setTimeout(() => invoke('shell:set-drawer', { open: true, snap: 'peek' }), 220);
         }
         return res;
       },
@@ -147,7 +201,7 @@
       updateVaultSettings: (patch) => invoke('vault:update-settings', patch),
       autofillCredential: async (id) => {
         const res = await invoke('vault:autofill', id);
-        if (window.innerWidth <= 780 && res && res.filled) {
+        if (window.innerWidth < 768 && res && res.filled) {
           await invoke('shell:set-drawer', { open: false });
         }
         return res;
@@ -170,9 +224,11 @@
 
   function resolveBridge() {
     if (window.autodomShell) {
-      bindChromeObserver((h) => {
-        if (typeof window.autodomShell.setChromeHeight === 'function') {
-          window.autodomShell.setChromeHeight(h);
+      bindLayoutObserver((insets) => {
+        if (typeof window.autodomShell.setLayoutInsets === 'function') {
+          window.autodomShell.setLayoutInsets(insets);
+        } else if (typeof window.autodomShell.setChromeHeight === 'function') {
+          window.autodomShell.setChromeHeight(insets.top);
         }
       });
       return {

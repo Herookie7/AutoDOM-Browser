@@ -37,14 +37,92 @@
           background: rgba(79, 70, 229, 0.06);
           pointer-events: auto;
           cursor: pointer;
+          touch-action: manipulation;
         }
         .xray-box:hover {
           background: rgba(79, 70, 229, 0.14);
           border-style: solid;
         }
+        .xray-row-box {
+          border: 1px dashed rgba(124, 58, 237, 0.45);
+          background: rgba(124, 58, 237, 0.03);
+          pointer-events: auto;
+          cursor: pointer;
+          touch-action: manipulation;
+        }
+        .xray-box.is-selected,
+        .xray-row-box.is-selected {
+          border: 2.5px solid #f59e0b;
+          background: rgba(245, 158, 11, 0.18);
+          box-shadow: 0 0 0 4px rgba(79, 70, 229, 0.28);
+          z-index: 6;
+        }
         .xray-table {
           border: 1.5px solid #7c3aed;
           background: rgba(124, 58, 237, 0.04);
+        }
+        .xray-tap-pill {
+          position: fixed;
+          left: 12px;
+          max-width: min(420px, calc(100vw - 24px));
+          background: #18181b;
+          color: #ffffff;
+          border: 1px solid #3f3f46;
+          border-radius: 12px;
+          padding: 8px 10px;
+          box-shadow: 0 12px 28px rgba(15, 23, 42, 0.34);
+          pointer-events: auto;
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 8px;
+          z-index: 20;
+        }
+        .xray-pill-info {
+          min-width: 0;
+          flex: 1;
+        }
+        .xray-pill-label {
+          font-size: 12px;
+          font-weight: 600;
+          color: #ffffff;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+        .xray-pill-selector {
+          font-size: 11px;
+          font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+          color: #a5b4fc;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+          margin-top: 2px;
+        }
+        .xray-pill-actions {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          flex-shrink: 0;
+        }
+        .xray-pill-btn {
+          min-width: 44px;
+          min-height: 44px;
+          border-radius: 8px;
+          border: 1px solid #52525b;
+          background: #27272a;
+          color: #ffffff;
+          font-size: 12px;
+          font-weight: 600;
+          padding: 0 10px;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+        }
+        .xray-pill-btn.primary {
+          background: #4f46e5;
+          border-color: #6366f1;
         }
         .badge {
           position: absolute;
@@ -74,7 +152,7 @@
         .hud {
           position: fixed;
           right: 16px;
-          bottom: 16px;
+          bottom: calc(16px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           width: 312px;
           max-width: calc(100vw - 24px);
           background: #ffffff;
@@ -181,7 +259,7 @@
         .autofill-bar {
           position: fixed;
           left: 16px;
-          bottom: 16px;
+          bottom: calc(16px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           max-width: calc(100vw - 32px);
           background: #ffffff;
           color: #14161a;
@@ -226,10 +304,50 @@
           font-size: 12px;
           cursor: pointer;
         }
+        @media (max-width: 767px), (pointer: coarse) {
+          .hud {
+            left: 12px;
+            right: 12px;
+            width: auto;
+            max-width: calc(100vw - 24px);
+            bottom: calc(12px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
+            padding: 10px 12px;
+          }
+          .hud .btn {
+            min-width: 44px;
+            min-height: 44px;
+            padding: 9px 12px;
+            font-size: 12.5px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+          }
+          .autofill-bar {
+            left: 12px;
+            right: 12px;
+            max-width: calc(100vw - 24px);
+            bottom: calc(12px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
+          }
+          .btn-fill, .btn-dismiss, .autofill-select {
+            min-width: 44px;
+            min-height: 44px;
+            padding: 8px 12px;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+          }
+          .xray-tap-pill {
+            right: 12px;
+          }
+        }
       `;
       const xrayLayer = doc.createElement('div');
       xrayLayer.className = 'layer';
       xrayLayer.id = 'xray-layer';
+
+      const xrayPillLayer = doc.createElement('div');
+      xrayPillLayer.className = 'layer';
+      xrayPillLayer.id = 'xray-pill-layer';
 
       const dryRunLayer = doc.createElement('div');
       dryRunLayer.className = 'layer';
@@ -241,7 +359,23 @@
       const autofillLayer = doc.createElement('div');
       autofillLayer.id = 'autofill-layer';
 
-      shadow.append(style, xrayLayer, dryRunLayer, autofillLayer, hudLayer);
+      shadow.append(style, xrayLayer, dryRunLayer, autofillLayer, hudLayer, xrayPillLayer);
+
+      const win = doc.defaultView;
+      if (win && win.visualViewport && !win.__autodomKbBound) {
+        win.__autodomKbBound = true;
+        const syncKbOffset = () => {
+          const kb = Math.max(
+            0,
+            Math.round(win.innerHeight - win.visualViewport.height - win.visualViewport.offsetTop)
+          );
+          const h = doc.getElementById(HOST_ID);
+          if (h) h.style.setProperty('--autodom-kb-offset', `${kb}px`);
+        };
+        syncKbOffset();
+        win.visualViewport.addEventListener('resize', syncKbOffset);
+        win.visualViewport.addEventListener('scroll', syncKbOffset);
+      }
     }
     return shadow;
   }
@@ -251,14 +385,109 @@
     if (!host || !host.shadowRoot) return;
     const layer = host.shadowRoot.getElementById(layerId);
     if (layer) layer.innerHTML = '';
-    if (layerId === 'xray-layer' && doc.__autodomXrayCleanup) {
-      doc.__autodomXrayCleanup();
-      doc.__autodomXrayCleanup = null;
+    if (layerId === 'xray-layer') {
+      const pillLayer = host.shadowRoot.getElementById('xray-pill-layer');
+      if (pillLayer) pillLayer.innerHTML = '';
+      if (doc.__autodomXrayCleanup) {
+        doc.__autodomXrayCleanup();
+        doc.__autodomXrayCleanup = null;
+      }
     }
     if (layerId === 'dryrun-layer' && doc.__autodomDryCleanup) {
       doc.__autodomDryCleanup();
       doc.__autodomDryCleanup = null;
     }
+  }
+
+  function renderXRaySelectionPill(item, rect, doc = document) {
+    const shadow = ensureHost(doc);
+    const pillLayer = shadow.getElementById('xray-pill-layer');
+    if (!pillLayer) return;
+    pillLayer.innerHTML = '';
+    if (!item) return;
+
+    const win = doc.defaultView;
+    const vw = (win && win.innerWidth) || 360;
+    const vh = (win && win.innerHeight) || 640;
+
+    const pill = doc.createElement('div');
+    pill.id = 'xray-selection-pill';
+    pill.className = 'xray-tap-pill';
+
+    const info = doc.createElement('div');
+    info.className = 'xray-pill-info';
+
+    const lbl = doc.createElement('div');
+    lbl.id = 'xray-pill-label';
+    lbl.className = 'xray-pill-label';
+    lbl.textContent = item.displayLabel || item.label || 'Element';
+
+    const sel = doc.createElement('div');
+    sel.id = 'xray-pill-selector';
+    sel.className = 'xray-pill-selector';
+    sel.textContent = item.selector || '';
+
+    info.append(lbl, sel);
+
+    const actions = doc.createElement('div');
+    actions.className = 'xray-pill-actions';
+
+    const copyBtn = doc.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'xray-pill-btn primary';
+    copyBtn.textContent = 'Copy';
+    copyBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (win && win.navigator && win.navigator.clipboard && win.navigator.clipboard.writeText) {
+        win.navigator.clipboard.writeText(item.selector || '').catch(() => {});
+      }
+      if (typeof globalThis.__autodomHudCallback === 'function') {
+        globalThis.__autodomHudCallback('copyText', { text: item.selector || '' });
+      }
+      copyBtn.textContent = 'Copied';
+      setTimeout(() => {
+        if (copyBtn.isConnected) copyBtn.textContent = 'Copy';
+      }, 1200);
+    };
+
+    const closeBtn = doc.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'xray-pill-btn';
+    closeBtn.setAttribute('aria-label', 'Dismiss inspector pill');
+    closeBtn.textContent = '×';
+    closeBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      pillLayer.innerHTML = '';
+      const xrayLayer = shadow.getElementById('xray-layer');
+      if (xrayLayer) {
+        xrayLayer.querySelectorAll('.is-selected').forEach((n) => n.classList.remove('is-selected'));
+      }
+    };
+
+    actions.append(copyBtn, closeBtn);
+    pill.append(info, actions);
+
+    // Position cleanly below or above tapped target without overflowing viewport
+    const rTop = rect ? (rect.top ?? rect.y ?? 80) : 80;
+    const rBottom = rect ? (rect.bottom ?? (rTop + (rect.height || 36))) : 116;
+    const rLeft = rect ? (rect.left ?? rect.x ?? 12) : 12;
+    const pillH = 66;
+    const preferBelow = rBottom + 10 + pillH <= vh - 12;
+    const clampedTop = preferBelow
+      ? Math.max(8, rBottom + 8)
+      : Math.max(8, Math.min(vh - pillH - 12, rTop - pillH - 8));
+
+    pill.style.top = `${Math.round(clampedTop)}px`;
+    if (vw >= 768) {
+      const maxLeft = Math.max(12, vw - 432);
+      pill.style.left = `${Math.round(Math.max(12, Math.min(maxLeft, rLeft)))}px`;
+      pill.style.right = 'auto';
+      pill.style.width = 'min(420px, calc(100vw - 24px))';
+    }
+
+    pillLayer.appendChild(pill);
   }
 
   function renderXRay(fields, tables = [], doc = document) {
@@ -269,18 +498,43 @@
       doc.__autodomXrayCleanup = null;
     }
 
+    let selectedSelector = null;
+
+    const getBoxRect = (el, fallback) => {
+      if (el && typeof el.getBoundingClientRect === 'function') {
+        const er = el.getBoundingClientRect();
+        if (er && er.width > 0 && er.height > 0) return er;
+      }
+      return fallback || null;
+    };
+
+    const selectOverlayItem = (boxEl, item, rect) => {
+      selectedSelector = item.selector || null;
+      layer.querySelectorAll('.is-selected').forEach((n) => n.classList.remove('is-selected'));
+      if (boxEl) boxEl.classList.add('is-selected');
+      renderXRaySelectionPill(item, rect, doc);
+      if (typeof globalThis.__autodomHudCallback === 'function') {
+        globalThis.__autodomHudCallback('xraySelect', {
+          index: item.index,
+          selector: item.selector,
+          label: item.label,
+          kind: item.kind,
+        });
+      }
+    };
+
     const paint = () => {
       layer.innerHTML = '';
 
       for (const t of tables) {
         const tableEl = t.selector ? doc.querySelector(t.selector) : null;
         if (!tableEl) continue;
-        const r = tableEl.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0) continue;
+        const r = getBoxRect(tableEl, t.rect);
+        if (!r || r.width <= 0 || r.height <= 0) continue;
         const box = doc.createElement('div');
         box.className = 'box xray-table';
-        box.style.left = `${r.left}px`;
-        box.style.top = `${r.top}px`;
+        box.style.left = `${r.left ?? r.x}px`;
+        box.style.top = `${r.top ?? r.y}px`;
         box.style.width = `${r.width}px`;
         box.style.height = `${r.height}px`;
         const badge = doc.createElement('div');
@@ -288,25 +542,72 @@
         badge.textContent = `Table #${t.tableIndex + 1} (${t.rowCount} rows${t.rowKeyColumn ? ` · Key: ${t.rowKeyColumn.header}` : ''})`;
         box.appendChild(badge);
         layer.appendChild(box);
+
+        // Tap-to-Inspect support for table rows
+        const bodyRows = Array.from(tableEl.querySelectorAll('tbody tr, tr')).filter(
+          (tr) => tr.querySelector('td') && !tr.closest('#__autodom-host')
+        );
+        bodyRows.slice(0, 40).forEach((tr, rowIdx) => {
+          const rr = getBoxRect(tr, null);
+          if (!rr || rr.width <= 0 || rr.height <= 0) return;
+          const rowSel = `${t.selector} tbody tr:nth-child(${rowIdx + 1})`;
+          const keyIdx = t.rowKeyColumn ? t.rowKeyColumn.colIndex : 0;
+          const keyCell = tr.children && tr.children[keyIdx];
+          const rowKeyText = keyCell ? String(keyCell.textContent || '').trim().slice(0, 28) : `#${rowIdx + 1}`;
+          const rowLabel = `Table #${t.tableIndex + 1} · Row ${rowKeyText || `#${rowIdx + 1}`}`;
+
+          const rowBox = doc.createElement('div');
+          rowBox.className = `box xray-row-box${selectedSelector === rowSel ? ' is-selected' : ''}`;
+          rowBox.style.left = `${rr.left ?? rr.x}px`;
+          rowBox.style.top = `${rr.top ?? rr.y}px`;
+          rowBox.style.width = `${rr.width}px`;
+          rowBox.style.height = `${rr.height}px`;
+          rowBox.dataset.selector = rowSel;
+          rowBox.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            selectOverlayItem(
+              rowBox,
+              {
+                index: null,
+                selector: rowSel,
+                label: rowLabel,
+                displayLabel: rowLabel,
+                kind: 'table-row',
+              },
+              rr
+            );
+          });
+          layer.appendChild(rowBox);
+        });
       }
 
       for (const f of fields || []) {
         const el = f.selector ? doc.querySelector(f.selector) : null;
-        const r = el ? el.getBoundingClientRect() : f.rect;
+        const r = getBoxRect(el, f.rect);
         if (!r || r.width <= 0 || r.height <= 0) continue;
         const box = doc.createElement('div');
-        box.className = 'box xray-box';
+        box.className = `box xray-box${selectedSelector === f.selector ? ' is-selected' : ''}`;
         box.style.left = `${r.left ?? r.x}px`;
         box.style.top = `${r.top ?? r.y}px`;
         box.style.width = `${r.width}px`;
         box.style.height = `${r.height}px`;
-        box.title = `${f.label}\nSelector: ${f.selector}`;
+        box.dataset.selector = f.selector;
+        const displayLabel = `#${f.index} ${f.label || f.type}`;
         box.addEventListener('click', (e) => {
           e.preventDefault();
           e.stopPropagation();
-          if (typeof globalThis.__autodomHudCallback === 'function') {
-            globalThis.__autodomHudCallback('xraySelect', { index: f.index, selector: f.selector, label: f.label });
-          }
+          selectOverlayItem(
+            box,
+            {
+              index: f.index,
+              selector: f.selector,
+              label: f.label || f.type,
+              displayLabel,
+              kind: f.kind || f.type,
+            },
+            r
+          );
         });
 
         const badge = doc.createElement('div');
