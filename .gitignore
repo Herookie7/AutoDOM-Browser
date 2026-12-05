@@ -1,0 +1,20 @@
+# Dependencies & local caches
+node_modules/
+.npm-cache/
+
+# Generated mobile bundles & Android build outputs
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/app/src/main/assets/autodom/
+*.apk
+*.aab
+
+# Private local demo scripts
+demo scripts/
+
+# Logs & OS metadata
+*.log
+.DS_Store

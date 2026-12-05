@@ -1,0 +1,382 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>AutoDOM Browser</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="chrome-header">
+    <div class="tab-strip">
+      <div class="window-brand" title="AutoDOM Browser">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="2.5" y="3.5" width="15" height="13" rx="2.5"/>
+          <path d="M2.5 7.5h15M7.5 11l-1.7 1.5L7.5 14M12.5 11l1.7 1.5-1.7 1.5M10.4 10.5l-.8 4"/>
+        </svg>
+      </div>
+      <div id="tabs-list" class="tabs-list"></div>
+      <button id="btn-new-tab" class="icon-btn icon-btn-sm" title="New Tab (Ctrl+T)" aria-label="New Tab">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+      </button>
+    </div>
+
+    <div class="nav-bar">
+      <div class="nav-controls">
+        <button id="btn-back" class="icon-btn" title="Back" aria-label="Back">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 3.5L5.5 8l4.5 4.5"/></svg>
+        </button>
+        <button id="btn-forward" class="icon-btn" title="Forward" aria-label="Forward">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5L10.5 8 6 12.5"/></svg>
+        </button>
+        <button id="btn-reload" class="icon-btn" title="Reload (Ctrl+R)" aria-label="Reload">
+          <svg viewBox="0 0 16 16" width="14.5" height="14.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7M13.5 2.5v2.7h-2.7"/></svg>
+        </button>
+        <button id="btn-home" class="icon-btn" title="Start Page" aria-label="Start Page">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 7.5L8 3l5.5 4.5V13a1 1 0 0 1-1 1h-3v-4h-3v4h-3a1 1 0 0 1-1-1V7.5z"/></svg>
+        </button>
+      </div>
+
+      <form id="url-form" class="url-form">
+        <div class="omnibox">
+          <span id="url-origin-badge" class="omnibox-badge" title="Connection">LOCAL</span>
+          <input
+            id="url-input"
+            type="text"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="Enter URL (https://…) or search"
+          />
+          <span class="omnibox-kbd" title="Focus Address Bar">Ctrl+L</span>
+        </div>
+      </form>
+
+      <div class="toolbar-actions">
+        <button id="btn-desktop-mode" class="icon-btn" title="Toggle Desktop Site Mode" aria-label="Desktop Mode">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="8.5" rx="1.5"/><path d="M5.5 13.5h5M8 11v2.5"/></svg>
+        </button>
+        <button id="btn-passwords" class="icon-btn icon-btn-badge" title="Saved Passwords &amp; Autofill" aria-label="Passwords">
+          <svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="5.5" cy="8" r="2.5"/><path d="M8 8h6M12 8v2M14 8v1.5"/></svg>
+          <span id="passwords-dot" class="icon-dot hidden"></span>
+        </button>
+        <button id="btn-inspect" class="btn btn-ink" title="Distill DOM &amp; toggle X-Ray overlays (Ctrl+Shift+I)">
+          <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14M5.5 7h3M7 5.5v3"/></svg>
+          <span>Inspect</span>
+        </button>
+        <button id="btn-kill-switch" class="btn btn-stop-pill" title="Emergency Stop (Esc)">
+          <span class="stop-dot"></span>
+          <span>Stop</span>
+          <kbd class="kbd-mini">Esc</kbd>
+        </button>
+        <button id="btn-toggle-drawer" class="icon-btn" title="Toggle Automation Panel" aria-label="Toggle Panel">
+          <svg viewBox="0 0 16 16" width="15.5" height="15.5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2.5" width="12" height="11" rx="2"/><path d="M10.2 2.5v11"/></svg>
+        </button>
+      </div>
+    </div>
+
+    <div id="save-password-bar" class="save-pw-bar hidden">
+      <div class="save-pw-text">
+        Save password for <strong id="save-pw-user"></strong> on <span id="save-pw-origin"></span>?
+      </div>
+      <div class="btn-row-tight">
+        <button id="btn-save-pw-confirm" class="btn btn-xs btn-primary" type="button">Save</button>
+        <button id="btn-save-pw-dismiss" class="btn btn-xs btn-secondary" type="button">Dismiss</button>
+      </div>
+    </div>
+
+    <div id="loading-bar" class="loading-bar hidden"></div>
+  </header>
+
+  <main class="workspace">
+    <section class="viewport-placeholder">
+      <div class="placeholder-hint">Loading page…</div>
+    </section>
+
+    <aside id="automation-drawer" class="drawer">
+      <div id="drawer-resize-handle" class="drawer-resize-handle" title="Drag to resize panel"></div>
+
+      <div class="drawer-header">
+        <nav class="segmented-tabs" role="tablist">
+          <button class="dtab active" data-panel="inspect" role="tab">Inspect</button>
+          <button class="dtab" data-panel="script" role="tab">Script</button>
+          <button class="dtab" data-panel="job" role="tab">
+            Jobs
+            <span id="job-tab-badge" class="tab-badge hidden">0</span>
+          </button>
+          <button class="dtab" data-panel="recipes" role="tab">Recipes</button>
+          <button class="dtab" data-panel="logins" role="tab">Logins</button>
+        </nav>
+      </div>
+
+      <!-- INSPECT PANEL -->
+      <section id="panel-inspect" class="drawer-panel active">
+        <div class="card-block">
+          <div class="section-row">
+            <div>
+              <h3 class="card-title">Page Blueprint</h3>
+              <p class="card-sub" id="inspect-url-sub">Scan the live page to extract inputs and tables</p>
+            </div>
+            <label class="switch-label" title="Toggle X-Ray element highlights on page">
+              <input id="chk-xray" type="checkbox" class="switch-input" />
+              <span class="switch-track"></span>
+              <span class="switch-text">X-Ray</span>
+            </label>
+          </div>
+
+          <div id="inspect-stats" class="metrics-bar">
+            <div class="metric-chip"><strong id="stat-inputs">0</strong><span>Inputs</span></div>
+            <div class="metric-chip"><strong id="stat-tables">0</strong><span>Tables</span></div>
+            <div class="metric-chip"><strong id="stat-actions">0</strong><span>Actions</span></div>
+            <div class="metric-chip"><strong id="stat-frames">1</strong><span>Frames</span></div>
+          </div>
+
+          <div class="btn-row">
+            <button id="btn-copy-prompt" class="btn btn-primary flex-1">
+              <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="8.5" height="8.5" rx="1.5"/><path d="M11 5V3.5A1.5 1.5 0 0 0 9.5 2h-6A1.5 1.5 0 0 0 2 3.5v6A1.5 1.5 0 0 0 3.5 11H5"/></svg>
+              <span>Copy AI Prompt</span>
+            </button>
+            <button id="btn-copy-json" class="btn btn-secondary">Copy JSON</button>
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="section-row">
+            <h3 class="group-title">Tables &amp; Row Keys</h3>
+          </div>
+          <div id="tables-list" class="list-stack empty-state">
+            Click <strong>Inspect</strong> in the toolbar to map form fields, labels, and table columns.
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="section-row">
+            <h3 class="group-title">Interactive Controls</h3>
+            <span class="count-pill" id="fields-count-badge">0</span>
+          </div>
+
+          <div class="filter-bar">
+            <div class="search-wrap">
+              <svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L13.5 13.5"/></svg>
+              <input id="field-search" type="text" placeholder="Filter by label or selector…" />
+            </div>
+            <div class="chip-filters">
+              <button class="filter-chip active" data-filter="all">All</button>
+              <button class="filter-chip" data-filter="input">Inputs</button>
+              <button class="filter-chip" data-filter="action">Actions</button>
+              <button class="filter-chip" data-filter="required">Required</button>
+            </div>
+          </div>
+
+          <div id="fields-list" class="list-stack list-tall"></div>
+        </div>
+
+        <details class="panel-group border-none">
+          <summary class="group-title summary-toggle">Compact Blueprint JSON</summary>
+          <pre id="blueprint-json-preview" class="code-preview">Not inspected yet.</pre>
+        </details>
+      </section>
+
+      <!-- SCRIPT & DRY-RUN PANEL -->
+      <section id="panel-script" class="drawer-panel">
+        <div class="card-block card-compact">
+          <div class="section-row" style="margin-bottom:0;">
+            <span class="group-title">Sandbox Presets</span>
+            <div class="btn-row-tight">
+              <button id="btn-preset-marks" class="btn btn-xs btn-secondary">Marks Portal</button>
+              <button id="btn-preset-spa" class="btn btn-xs btn-secondary">SPA + Iframe</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <div class="section-row">
+            <label for="data-input" class="group-title">Dataset (CSV / TSV / JSON)</label>
+            <span id="data-rows-badge" class="count-pill">0 rows</span>
+          </div>
+          <textarea
+            id="data-input"
+            class="editor-area editor-sm"
+            spellcheck="false"
+            placeholder="Paste CSV, spreadsheet rows, or JSON array (available as autodom.data)"
+          ></textarea>
+          <div id="data-columns-bar" class="columns-bar hidden"></div>
+        </div>
+
+        <div class="panel-group">
+          <div class="section-row">
+            <label for="script-input" class="group-title">Automation Script</label>
+            <div class="btn-row-tight">
+              <button id="btn-load-js" class="btn btn-xs btn-secondary" type="button" title="Load a local .js or UserScript file">Load .js</button>
+              <input id="script-file-input" type="file" accept=".js,.user.js,.txt" class="hidden" />
+              <select id="sel-snippet" class="select-xs" title="Insert helper snippet">
+                <option value="">+ Snippet</option>
+                <option value="setValue">Set Field Value</option>
+                <option value="tableLoop">Loop Dataset + Row Key</option>
+                <option value="iframeSet">Fill Inside Iframe</option>
+                <option value="submitGuard">Guarded Submit</option>
+              </select>
+              <button id="btn-clear-overlays" class="btn btn-xs btn-secondary">Clear Overlays</button>
+            </div>
+          </div>
+          <textarea
+            id="script-input"
+            class="editor-area editor-lg"
+            spellcheck="false"
+            placeholder="Paste JavaScript from Gemini, ChatGPT, or Claude here (top-level await supported)…"
+          ></textarea>
+        </div>
+
+        <div class="card-block card-compact">
+          <label class="toggle-row">
+            <input id="chk-submit-guard" type="checkbox" checked />
+            <span><strong>Submit Guard</strong> — pause for review before submit</span>
+          </label>
+          <label class="toggle-row">
+            <input id="chk-persistent" type="checkbox" checked />
+            <span><strong>Reload Auto-Resume</strong> — survive page reloads &amp; pagination</span>
+          </label>
+          <div class="config-grid">
+            <label class="config-field">
+              <span>Scope</span>
+              <select id="sel-scope-mode" class="select-sm">
+                <option value="origin">Same origin (multi-page)</option>
+                <option value="origin_path">Exact path only</option>
+              </select>
+            </label>
+            <label class="config-field">
+              <span>On Error</span>
+              <select id="sel-error-mode" class="select-sm">
+                <option value="continue">Log &amp; continue</option>
+                <option value="pause">Pause on error</option>
+              </select>
+            </label>
+          </div>
+        </div>
+
+        <div class="action-bar">
+          <button id="btn-dry-run" class="btn btn-secondary flex-1">
+            <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8s2.5-4.5 6.5-4.5S14.5 8 14.5 8s-2.5 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></svg>
+            <span>Dry-Run Preview</span>
+          </button>
+          <button id="btn-run-job" class="btn btn-primary flex-1">
+            <svg viewBox="0 0 16 16" width="13.5" height="13.5" fill="currentColor"><path d="M4.5 3.2l8 4.8-8 4.8V3.2z"/></svg>
+            <span>Run Workflow</span>
+          </button>
+        </div>
+
+        <div id="dry-run-report" class="report-box hidden"></div>
+      </section>
+
+      <!-- JOB ENGINE PANEL -->
+      <section id="panel-job" class="drawer-panel">
+        <div class="card-block">
+          <div class="section-row">
+            <h3 class="card-title">Execution Monitor</h3>
+            <span id="job-status-pill" class="pill pill-idle">Idle</span>
+          </div>
+          <div id="job-meta" class="job-meta">No active workflow on this tab.</div>
+
+          <div class="progress-wrap">
+            <div class="progress-bar"><div id="job-progress-fill" class="progress-fill" style="width:0%"></div></div>
+            <div class="progress-row">
+              <span class="progress-text" id="job-progress-text">0 / 0 completed</span>
+              <span class="progress-pct" id="job-progress-pct">0%</span>
+            </div>
+          </div>
+
+          <div id="submit-guard-banner" class="guard-banner hidden">
+            <div>
+              <strong>Submit Guard Active</strong>
+              <div class="guard-sub">Inspect highlighted fields on the page before submitting.</div>
+            </div>
+            <button id="btn-confirm-submit" class="btn btn-warn hidden">Confirm Submit</button>
+          </div>
+
+          <div class="btn-row" style="margin-top:10px;">
+            <button id="btn-pause-job" class="btn btn-secondary flex-1">Pause</button>
+            <button id="btn-resume-job" class="btn btn-secondary flex-1">Resume</button>
+            <button id="btn-stop-job" class="btn btn-danger flex-1">Stop</button>
+          </div>
+        </div>
+
+        <div class="panel-group">
+          <h3 class="group-title" style="margin-bottom:8px;">Checkpoints</h3>
+          <div class="keys-split">
+            <div class="keys-col">
+              <div class="sub-lbl">Completed (<span id="completed-keys-count">0</span>)</div>
+              <div id="completed-keys-list" class="keys-box"></div>
+            </div>
+            <div class="keys-col">
+              <div class="sub-lbl">Failed (<span id="failed-keys-count">0</span>)</div>
+              <div id="failed-keys-list" class="keys-box"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel-group border-none">
+          <h3 class="group-title" style="margin-bottom:8px;">Activity Log</h3>
+          <div id="job-logs-list" class="logs-box"></div>
+        </div>
+      </section>
+
+      <!-- RECIPES PANEL -->
+      <section id="panel-recipes" class="drawer-panel">
+        <div class="card-block">
+          <h3 class="card-title" style="margin-bottom:8px;">Save Workflow Recipe</h3>
+          <input id="recipe-name" class="input-sm" type="text" placeholder="Workflow name (e.g., Monthly Marks Import)" />
+          <input id="recipe-desc" class="input-sm" type="text" placeholder="Notes or target portal (optional)" style="margin-top:7px;" />
+          <div class="btn-row" style="margin-top:9px;">
+            <button id="btn-save-recipe" class="btn btn-primary flex-1">Save Recipe</button>
+            <button id="btn-import-recipe" class="btn btn-secondary">Import .json</button>
+          </div>
+          <input id="recipe-file-input" type="file" accept=".json,application/json" class="hidden" />
+        </div>
+
+        <div class="panel-group border-none">
+          <h3 class="group-title" style="margin-bottom:8px;">Saved Library</h3>
+          <div id="recipes-list" class="list-stack list-tall"></div>
+        </div>
+      </section>
+
+      <!-- LOGINS / PASSWORD VAULT PANEL -->
+      <section id="panel-logins" class="drawer-panel">
+        <div class="card-block card-compact">
+          <label class="toggle-row">
+            <input id="chk-offer-save" type="checkbox" checked />
+            <span><strong>Offer to save passwords</strong> when signing in</span>
+          </label>
+          <label class="toggle-row" style="margin-bottom:0;">
+            <input id="chk-autofill-single" type="checkbox" />
+            <span><strong>Auto-fill automatically</strong> when 1 saved login matches</span>
+          </label>
+        </div>
+
+        <div class="card-block">
+          <h3 class="card-title" style="margin-bottom:8px;">Add / Update Login</h3>
+          <input id="vault-origin" class="input-sm" type="text" placeholder="Site origin (e.g., https://portal.example.com)" />
+          <div class="config-grid" style="margin-top:7px;border-top:none;padding-top:0;">
+            <input id="vault-username" class="input-sm" type="text" placeholder="Username or ID" />
+            <input id="vault-password" class="input-sm" type="password" placeholder="Password" />
+          </div>
+          <button id="btn-vault-save" class="btn btn-primary" style="width:100%;margin-top:8px;">Save Credential</button>
+        </div>
+
+        <div class="panel-group border-none">
+          <div class="section-row">
+            <h3 class="group-title">Saved Logins</h3>
+            <span class="count-pill" id="vault-count-badge">0</span>
+          </div>
+          <div id="vault-list" class="list-stack list-tall"></div>
+        </div>
+      </section>
+
+      <div id="toast-bar" class="toast hidden"></div>
+    </aside>
+  </main>
+
+  <script src="../core/prompt-builder.js"></script>
+  <script src="../core/presets.js"></script>
+  <script src="platform-bridge.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

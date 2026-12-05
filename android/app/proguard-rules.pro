@@ -1,0 +1,1 @@
+# AutoDOM Browser ProGuard rules

@@ -1,0 +1,1427 @@
+package com.autodom.browser
+
+import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.net.Uri
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+
+class MainActivity : Activity() {
+
+    private data class TabState(
+        val id: String,
+        val webView: WebView,
+        var url: String,
+        var title: String = "Loading…",
+        var isLoading: Boolean = true,
+        var desktopMode: Boolean = false,
+        var xrayVisible: Boolean = false,
+        var lastInspection: JSONObject? = null,
+        var activeJobId: String? = null,
+        var activeToken: String? = null,
+        var hudToken: String? = null,
+        var loginToken: String? = null,
+        var executingJob: Boolean = false,
+        var navigatedDuringRun: Boolean = false,
+        var reloadedDuringRun: Boolean = false,
+        var aborted: Boolean = false,
+        var submitGuardRpcId: Int? = null,
+        var pendingResumeJobId: String? = null,
+        var resumeRunnable: Runnable? = null
+    )
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private lateinit var rootContainer: LinearLayout
+    private lateinit var shellWebView: WebView
+    private lateinit var pageContainer: FrameLayout
+
+    private lateinit var demoServer: LocalDemoServer
+    private lateinit var jobStore: AndroidJobStore
+    private lateinit var recipeStore: AndroidRecipeStore
+    private lateinit var vaultStore: AndroidVaultStore
+
+    private lateinit var distillerSource: String
+    private lateinit var runtimeSource: String
+    private lateinit var overlaySource: String
+    private lateinit var autofillSource: String
+
+    private lateinit var mobileUa: String
+    private val desktopUa =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private val tabs = LinkedHashMap<String, TabState>()
+    private val tabOrder = mutableListOf<String>()
+    private var activeTabId: String? = null
+    private var drawerOpen = false
+    private var chromeHeightDp = 92
+    private var pendingSaveCredential: JSONObject? = null
+
+    private val evalCallbacks = ConcurrentHashMap<Int, (Boolean, String, String) -> Unit>()
+    private val evalSeq = AtomicInteger(1)
+
+    private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var pendingExportJson: String? = null
+
+    companion object {
+        private const val REQ_FILE_PICKER = 1001
+        private const val REQ_EXPORT_RECIPE = 1002
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        distillerSource = readAsset("autodom/core/distiller.js")
+        runtimeSource = readAsset("autodom/core/runtime-bridge.js")
+        overlaySource = readAsset("autodom/core/overlay.js")
+        autofillSource = readAsset("autodom/core/autofill.js")
+        mobileUa = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+
+        jobStore = AndroidJobStore(this)
+        recipeStore = AndroidRecipeStore(this)
+        vaultStore = AndroidVaultStore(this)
+        demoServer = LocalDemoServer().also { it.start() }
+
+        rootContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#F5F6F8"))
+        }
+
+        shellWebView = WebView(this).apply {
+            configureShellWebSettings(settings)
+            addJavascriptInterface(ShellHostBridge(), "__autodomAndroidHost")
+            webViewClient = object : WebViewClient() {}
+            webChromeClient = object : WebChromeClient() {
+                override fun onShowFileChooser(
+                    webView: WebView?,
+                    filePathCallback: ValueCallback<Array<Uri>>?,
+                    fileChooserParams: FileChooserParams?
+                ): Boolean {
+                    this@MainActivity.filePathCallback?.onReceiveValue(null)
+                    this@MainActivity.filePathCallback = filePathCallback
+                    val intent = fileChooserParams?.createIntent()
+                        ?: Intent(Intent.ACTION_GET_CONTENT).apply {
+                            addCategory(Intent.CATEGORY_OPENABLE)
+                            type = "*/*"
+                        }
+                    @Suppress("DEPRECATION")
+                    startActivityForResult(intent, REQ_FILE_PICKER)
+                    return true
+                }
+            }
+        }
+
+        pageContainer = FrameLayout(this)
+
+        rootContainer.addView(
+            shellWebView,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        rootContainer.addView(
+            pageContainer,
+            LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        setContentView(rootContainer)
+        updateLayoutBounds()
+
+        shellWebView.loadUrl("file:///android_asset/autodom/renderer/index.html")
+        createTab(demoServer.baseUrl, makeActive = true)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        demoServer.stop()
+        for (tab in tabs.values) {
+            tab.webView.destroy()
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_FILE_PICKER) {
+            val uris = WebChromeClient.FileChooserParams.parseResult(resultCode, data)
+            filePathCallback?.onReceiveValue(uris)
+            filePathCallback = null
+        } else if (requestCode == REQ_EXPORT_RECIPE && resultCode == RESULT_OK) {
+            val uri = data?.data
+            val json = pendingExportJson
+            pendingExportJson = null
+            if (uri != null && json != null) {
+                try {
+                    contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                    sendToShell("autodom:toast", JSONObject().put("message", "Exported recipe file"))
+                } catch (e: Exception) {
+                    sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", e.message ?: "Export failed"))
+                }
+            }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (drawerOpen) {
+            drawerOpen = false
+            updateLayoutBounds()
+            emitStateUpdate()
+            return
+        }
+        val active = activeTabId?.let { tabs[it] }
+        if (active != null && active.webView.canGoBack()) {
+            active.webView.goBack()
+            return
+        }
+        @Suppress("DEPRECATION")
+        super.onBackPressed()
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureShellWebSettings(s: WebSettings) {
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.databaseEnabled = true
+        s.allowFileAccess = true
+        @Suppress("DEPRECATION")
+        s.allowFileAccessFromFileURLs = true
+        @Suppress("DEPRECATION")
+        s.allowUniversalAccessFromFileURLs = true
+        s.useWideViewPort = false
+        s.loadWithOverviewMode = false
+        s.setSupportZoom(false)
+        s.builtInZoomControls = false
+        s.displayZoomControls = false
+        s.textZoom = 100
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun applyPageWebSettings(tab: TabState) {
+        val s = tab.webView.settings
+        s.javaScriptEnabled = true
+        s.domStorageEnabled = true
+        s.databaseEnabled = true
+        s.allowFileAccess = true
+        s.useWideViewPort = true
+        s.loadWithOverviewMode = true
+        s.setSupportZoom(true)
+        s.builtInZoomControls = true
+        s.displayZoomControls = false
+        s.textZoom = 100
+        s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        s.userAgentString = if (tab.desktopMode) desktopUa else mobileUa
+        tab.webView.setInitialScale(0)
+    }
+
+    private fun injectDesktopViewportIfEnabled(tab: TabState) {
+        if (!tab.desktopMode) return
+        val js = """
+          (() => {
+            if (!document.head) return;
+            let meta = document.querySelector('meta[name="viewport"]');
+            if (!meta) {
+              meta = document.createElement('meta');
+              meta.name = 'viewport';
+              document.head.appendChild(meta);
+            }
+            meta.setAttribute('content', 'width=1280');
+          })();
+        """.trimIndent()
+        uiHandler.post { tab.webView.evaluateJavascript(js, null) }
+    }
+
+    private fun readAsset(path: String): String =
+        assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
+
+    private fun normalizeUrl(rawInput: String?): String {
+        val input = (rawInput ?: "").trim()
+        val home = demoServer.baseUrl
+        return when {
+            input.isEmpty() || input == "autodom://home" -> home
+            input == "autodom://marks" -> "$home/portal/marks"
+            input == "autodom://spa" -> "$home/portal/spa-form"
+            input == "autodom://login" -> "$home/portal/login"
+            Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(input) -> input
+            Regex("^(localhost|127\\.0\\.0\\.1)(:\\d+)?(/.*)?$", RegexOption.IGNORE_CASE).matches(input) -> "http://$input"
+            Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$").matches(input) -> "https://$input"
+            else -> "https://duckduckgo.com/?q=${URLEncoder.encode(input, "UTF-8")}"
+        }
+    }
+
+    private fun updateLayoutBounds() {
+        val density = resources.displayMetrics.density
+        val topPx = Math.round(chromeHeightDp * density)
+
+        if (drawerOpen) {
+            shellWebView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            pageContainer.visibility = View.GONE
+        } else {
+            shellWebView.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                topPx
+            )
+            pageContainer.visibility = View.VISIBLE
+            pageContainer.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        for (tab in tabs.values) {
+            tab.webView.visibility = if (tab.id == activeTabId) View.VISIBLE else View.GONE
+        }
+    }
+
+    private fun createTab(initialUrl: String, makeActive: Boolean = true): TabState {
+        val id = UUID.randomUUID().toString()
+        val targetUrl = normalizeUrl(initialUrl)
+
+        val wv = WebView(this).apply {
+            CookieManager.getInstance().setAcceptCookie(true)
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            addJavascriptInterface(PageHostBridge(id), "__autodomPageBridge")
+        }
+
+        val tab = TabState(id = id, webView = wv, url = targetUrl, desktopMode = false)
+        applyPageWebSettings(tab)
+        tabs[id] = tab
+        tabOrder.add(id)
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onReceivedTitle(view: WebView?, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    tab.title = title
+                    emitStateUpdate()
+                }
+            }
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                tab.isLoading = true
+                if (url != null) tab.url = url
+                tab.navigatedDuringRun = true
+                tab.xrayVisible = false
+                tab.lastInspection = null
+                tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
+                tab.resumeRunnable = null
+                emitStateUpdate()
+            }
+
+            override fun onPageCommitVisible(view: WebView?, url: String?) {
+                super.onPageCommitVisible(view, url)
+                injectDesktopViewportIfEnabled(tab)
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                tab.isLoading = false
+                if (url != null) tab.url = url
+                tab.title = view?.title?.takeIf { it.isNotBlank() } ?: tab.url
+                if (tab.executingJob) tab.reloadedDuringRun = true
+                injectDesktopViewportIfEnabled(tab)
+                emitStateUpdate()
+
+                setupAutofillForTab(tab)
+
+                val matchingJob = jobStore.findActiveJobForTabAndUrl(tab.id, tab.url)
+                if (matchingJob != null && matchingJob.optBoolean("active") && matchingJob.optBoolean("persistent")) {
+                    val jobId = matchingJob.getString("id")
+                    val doneCount = matchingJob.optJSONArray("completedKeys")?.length() ?: 0
+                    tab.activeJobId = jobId
+                    jobStore.setStatus(
+                        jobId,
+                        "resuming",
+                        active = true,
+                        currentStep = "Reload detected — resuming ($doneCount done)…",
+                        incrementRunCount = true,
+                        logMessage = "Reload detected on ${tab.url}; resuming…"
+                    )
+                    renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                    emitStateUpdate()
+                    jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+
+                    if (tab.executingJob) {
+                        tab.pendingResumeJobId = jobId
+                    } else {
+                        scheduleJobResume(tab, jobId, 320L)
+                    }
+                }
+            }
+        }
+
+        pageContainer.addView(
+            wv,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+
+        if (makeActive) {
+            activeTabId = id
+        }
+        updateLayoutBounds()
+        wv.loadUrl(targetUrl)
+        emitStateUpdate()
+        return tab
+    }
+
+    private fun closeTab(tabId: String) {
+        val tab = tabs[tabId] ?: return
+        emergencyStop(tabId)
+        pageContainer.removeView(tab.webView)
+        tab.webView.destroy()
+        tabs.remove(tabId)
+        tabOrder.remove(tabId)
+
+        if (tabOrder.isEmpty()) {
+            createTab(demoServer.baseUrl, true)
+        } else if (activeTabId == tabId) {
+            activeTabId = tabOrder.last()
+            updateLayoutBounds()
+        }
+        emitStateUpdate()
+    }
+
+    private fun switchTab(tabId: String) {
+        if (!tabs.containsKey(tabId)) return
+        activeTabId = tabId
+        updateLayoutBounds()
+        emitStateUpdate()
+    }
+
+    private fun buildPageShimJs(): String = """
+      if (!window.__autodomNativeBridge) {
+        let _rpcSeq = 1;
+        window.__autodomRpcPending = {};
+        window.__autodomOnPageRpc = (id, err, res) => {
+          const entry = window.__autodomRpcPending[id];
+          if (!entry) return;
+          delete window.__autodomRpcPending[id];
+          if (err) entry.reject(new Error(err));
+          else entry.resolve(res);
+        };
+        window.__autodomNativeBridge = {
+          rpc: (token, action, payload) => new Promise((resolve, reject) => {
+            const id = _rpcSeq++;
+            window.__autodomRpcPending[id] = { resolve, reject };
+            window.__autodomPageBridge.rpc(id, token, action, JSON.stringify(payload || {}));
+          }),
+          hudAction: (token, action, payload) => {
+            window.__autodomPageBridge.hudAction(token, action, JSON.stringify(payload || {}));
+            return Promise.resolve(true);
+          },
+          loginCapture: (token, payload) => {
+            window.__autodomPageBridge.loginCapture(token, JSON.stringify(payload || {}));
+            return Promise.resolve(true);
+          }
+        };
+      }
+    """.trimIndent()
+
+    private fun evalAsyncInWebView(webView: WebView, asyncBodyJs: String, onResult: (Boolean, String, String) -> Unit) {
+        val id = evalSeq.getAndIncrement()
+        evalCallbacks[id] = onResult
+        val wrapper = """
+          (async () => {
+            ${buildPageShimJs()}
+            try {
+              const __res = await (async () => { $asyncBodyJs })();
+              window.__autodomPageBridge.evalComplete($id, true, JSON.stringify(__res === undefined ? null : __res), "");
+            } catch (err) {
+              window.__autodomPageBridge.evalComplete($id, false, "null", err && err.message ? err.message : String(err));
+            }
+          })();
+        """.trimIndent()
+        uiHandler.post {
+            webView.evaluateJavascript(wrapper, null)
+        }
+    }
+
+    private fun setupAutofillForTab(tab: TabState) {
+        val loginToken = UUID.randomUUID().toString()
+        tab.loginToken = loginToken
+        val hudToken = tab.hudToken ?: UUID.randomUUID().toString().also { tab.hudToken = it }
+
+        val siteCreds = vaultStore.listCredentials(tab.url)
+        val settings = vaultStore.getSettings()
+        val safeCreds = JSONArray()
+        for (i in 0 until siteCreds.length()) {
+            val c = siteCreds.getJSONObject(i)
+            safeCreds.put(
+                JSONObject()
+                    .put("id", c.optString("id"))
+                    .put("origin", c.optString("origin"))
+                    .put("label", c.optString("label"))
+                    .put("username", c.optString("username"))
+            )
+        }
+
+        val detectJs = """
+          if (!globalThis.__AutoDomAutofill) { $autofillSource }
+          if (!globalThis.__AutoDomOverlay) { $overlaySource }
+          globalThis.__autodomHudCallback = (action, payload) => {
+            return window.__autodomNativeBridge.hudAction(${JSONObject.quote(hudToken)}, action, payload);
+          };
+          globalThis.__AutoDomAutofill.attachLoginCapture(document, (captured) => {
+            window.__autodomNativeBridge.loginCapture(${JSONObject.quote(loginToken)}, captured);
+          });
+          return globalThis.__AutoDomAutofill.detectLoginForms(document).length > 0;
+        """.trimIndent()
+
+        evalAsyncInWebView(tab.webView, detectJs) { ok, valJson, _ ->
+            if (!ok || valJson != "true" || siteCreds.length() == 0) return@evalAsyncInWebView
+            if (settings.optBoolean("autoFillSingle", false) && siteCreds.length() == 1) {
+                fillTabCredential(tab, siteCreds.getJSONObject(0))
+            } else {
+                uiHandler.post {
+                    tab.webView.evaluateJavascript(
+                        "if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.renderAutofillPrompt($safeCreds, document);",
+                        null
+                    )
+                }
+            }
+        }
+    }
+
+    private fun fillTabCredential(tab: TabState, cred: JSONObject) {
+        val js = """
+          if (!globalThis.__AutoDomAutofill) { $autofillSource }
+          if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.clearLayer('autofill-layer', document);
+          return globalThis.__AutoDomAutofill.autofillCredentials($cred, document);
+        """.trimIndent()
+        evalAsyncInWebView(tab.webView, js) { _, _, _ -> }
+    }
+
+    private fun renderPageHud(tab: TabState, hudState: JSONObject?) {
+        if (hudState == null) return
+        val token = tab.hudToken ?: UUID.randomUUID().toString().also { tab.hudToken = it }
+        val js = """
+          ${buildPageShimJs()}
+          if (!globalThis.__AutoDomOverlay) { $overlaySource }
+          globalThis.__autodomHudCallback = (action, payload) => {
+            return window.__autodomNativeBridge.hudAction(${JSONObject.quote(token)}, action, payload);
+          };
+          globalThis.__AutoDomOverlay.renderHud($hudState, document);
+          return true;
+        """.trimIndent()
+        evalAsyncInWebView(tab.webView, js) { _, _, _ -> }
+    }
+
+    private fun inspectTab(tabId: String, showXRay: Boolean, callback: (JSONObject?, String?) -> Unit) {
+        val tab = tabs[tabId] ?: return callback(null, "Tab not found")
+        val token = tab.hudToken ?: UUID.randomUUID().toString().also { tab.hudToken = it }
+        val js = """
+          if (!globalThis.__AutoDomDistiller) { $distillerSource }
+          if (!globalThis.__AutoDomOverlay) { $overlaySource }
+          const frames = [];
+          const mainRes = globalThis.__AutoDomDistiller.distillDocument(document, { url: location.href });
+          mainRes.frameIndex = 0;
+          mainRes.isMainFrame = true;
+          mainRes.frameName = '';
+          mainRes.frameUrl = location.href;
+          frames.push(mainRes);
+
+          const iframes = Array.from(document.querySelectorAll('iframe'));
+          iframes.forEach((ifr, idx) => {
+            try {
+              const idoc = ifr.contentDocument;
+              if (idoc) {
+                const sub = globalThis.__AutoDomDistiller.distillDocument(idoc, { url: ifr.src || location.href });
+                sub.frameIndex = idx + 1;
+                sub.isMainFrame = false;
+                sub.frameName = ifr.name || '';
+                sub.frameUrl = ifr.src || '';
+                frames.push(sub);
+              }
+            } catch (_) {}
+          });
+
+          if (${if (showXRay) "true" else "false"}) {
+            globalThis.__autodomHudCallback = (action, payload) => {
+              return window.__autodomNativeBridge.hudAction(${JSONObject.quote(token)}, action, payload);
+            };
+            globalThis.__AutoDomOverlay.renderXRay(mainRes.fields, mainRes.tables, document);
+          }
+          return { url: location.href, title: document.title, frames };
+        """.trimIndent()
+
+        evalAsyncInWebView(tab.webView, js) { ok, valJson, err ->
+            if (!ok) {
+                callback(null, err)
+                return@evalAsyncInWebView
+            }
+            try {
+                val parsed = JSONObject(valJson)
+                val frames = parsed.optJSONArray("frames") ?: JSONArray()
+                val blueprint = buildCompactBlueprint(frames)
+                val inspection = JSONObject().apply {
+                    put("url", parsed.optString("url"))
+                    put("title", parsed.optString("title"))
+                    put("inspectedAt", System.currentTimeMillis().toString())
+                    put("frames", frames)
+                    put("compactBlueprint", blueprint)
+                }
+                tab.lastInspection = inspection
+                tab.xrayVisible = showXRay
+                emitStateUpdate()
+                callback(inspection, null)
+            } catch (e: Exception) {
+                callback(null, e.message)
+            }
+        }
+    }
+
+    private fun buildCompactBlueprint(frames: JSONArray): JSONObject {
+        val main = if (frames.length() > 0) frames.optJSONObject(0) else JSONObject()
+        val standaloneFields = JSONArray()
+        val actions = JSONArray()
+        val tables = JSONArray()
+        val iframes = JSONArray()
+        for (i in 0 until frames.length()) {
+            val f = frames.optJSONObject(i) ?: continue
+            val isMain = f.optBoolean("isMainFrame", i == 0)
+            if (!isMain) {
+                iframes.put(
+                    JSONObject()
+                        .put("frameIndex", f.optInt("frameIndex"))
+                        .put("frameName", f.optString("frameName"))
+                        .put("frameUrl", f.optString("frameUrl"))
+                )
+            }
+            val fields = f.optJSONArray("fields") ?: JSONArray()
+            for (j in 0 until fields.length()) {
+                val fld = JSONObject(fields.getJSONObject(j).toString())
+                fld.remove("rect")
+                if (fld.has("tableContext")) continue
+                if (fld.optString("kind") == "action") actions.put(fld) else standaloneFields.put(fld)
+            }
+            val tbls = f.optJSONArray("tables") ?: JSONArray()
+            for (j in 0 until tbls.length()) tables.put(tbls.getJSONObject(j))
+        }
+        return JSONObject().apply {
+            put("url", main?.optString("url") ?: "")
+            put("title", main?.optString("title") ?: "")
+            if (iframes.length() > 0) put("iframes", iframes)
+            put("standaloneFields", standaloneFields)
+            put("tables", tables)
+            put("actions", actions)
+        }
+    }
+
+    private fun runDryRun(tabId: String, payload: JSONObject, callback: (JSONObject?, String?) -> Unit) {
+        val tab = tabs[tabId] ?: return callback(null, "Tab not found")
+        val token = UUID.randomUUID().toString()
+        tab.hudToken = token
+        val script = payload.optString("script", "")
+        val rawData = payload.optString("rawData", "")
+        val submitGuard = payload.optBoolean("submitGuard", true)
+
+        val js = """
+          if (!globalThis.__AutoDomRuntime) { $runtimeSource }
+          if (!globalThis.__AutoDomOverlay) { $overlaySource }
+          globalThis.__autodomAbortSignal = false;
+          globalThis.__autodomHudCallback = (action, payload) => {
+            return window.__autodomNativeBridge.hudAction(${JSONObject.quote(token)}, action, payload);
+          };
+          const res = await globalThis.__AutoDomRuntime.executeScript(${JSONObject.quote(script)}, {
+            doc: document,
+            isDryRun: true,
+            submitGuard: $submitGuard,
+            rawData: ${JSONObject.quote(rawData)}
+          });
+          globalThis.__AutoDomOverlay.renderDryRun(res.actions || [], document);
+          const setCount = (res.actions || []).filter((a) => a.kind === 'setValue' && a.valid).length;
+          const warnCount = (res.actions || []).filter((a) => !a.valid).length;
+          globalThis.__AutoDomOverlay.renderHud({
+            status: 'dry_run',
+            completedCount: setCount,
+            totalCount: (res.actions || []).length,
+            failedCount: warnCount,
+            message: warnCount > 0 ? warnCount + ' warning(s) detected' : 'Dry-Run ready'
+          }, document);
+          return res;
+        """.trimIndent()
+
+        evalAsyncInWebView(tab.webView, js) { ok, valJson, err ->
+            if (!ok) callback(null, err)
+            else callback(JSONObject(valJson), null)
+        }
+    }
+
+    private fun scheduleJobResume(tab: TabState, jobId: String, delayMs: Long) {
+        tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
+        tab.pendingResumeJobId = null
+        val r = Runnable {
+            tab.resumeRunnable = null
+            val latest = jobStore.getJob(jobId)
+            if (latest != null && latest.optBoolean("active") && !tab.executingJob && !tab.aborted) {
+                executeTabJob(tab.id, jobId)
+            }
+        }
+        tab.resumeRunnable = r
+        uiHandler.postDelayed(r, delayMs)
+    }
+
+    private fun executeTabJob(tabId: String, jobId: String) {
+        val tab = tabs[tabId] ?: return
+        val job = jobStore.getJob(jobId) ?: return
+        if (tab.executingJob) return
+
+        tab.executingJob = true
+        tab.navigatedDuringRun = false
+        tab.reloadedDuringRun = false
+        tab.aborted = false
+        tab.pendingResumeJobId = null
+        tab.submitGuardRpcId = null
+
+        val token = UUID.randomUUID().toString()
+        tab.activeToken = token
+        tab.hudToken = token
+
+        val runCount = job.optInt("runCount", 1)
+        jobStore.setStatus(
+            jobId,
+            "running",
+            active = job.optBoolean("persistent"),
+            currentStep = if (runCount > 1) "Resumed after reload (pass #$runCount)" else "Running script…"
+        )
+        emitStateUpdate()
+        jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+
+        val initialState = JSONObject().apply {
+            put("currentStep", job.optString("currentStep"))
+            put("totalCount", job.optInt("totalCount", 0))
+            put("completedKeys", job.optJSONArray("completedKeys") ?: JSONArray())
+            put("failedKeys", job.optJSONArray("failedKeys") ?: JSONArray())
+            put("custom", job.optJSONObject("custom") ?: JSONObject())
+        }
+
+        val js = """
+          if (!globalThis.__AutoDomRuntime) { $runtimeSource }
+          if (!globalThis.__AutoDomOverlay) { $overlaySource }
+          globalThis.__autodomAbortSignal = false;
+          globalThis.__autodomPauseSignal = false;
+          globalThis.__autodomHudCallback = (action, payload) => {
+            return window.__autodomNativeBridge.hudAction(${JSONObject.quote(token)}, action, payload);
+          };
+          const hostRpc = (action, payload) => {
+            if (action === 'frameSetValue') {
+              const ifr = document.querySelectorAll('iframe')[payload.frameIndex - 1];
+              if (!ifr || !ifr.contentDocument) throw new Error('Iframe #' + payload.frameIndex + ' unavailable');
+              const el = ifr.contentDocument.querySelector(payload.selector);
+              if (!el) throw new Error('Element not found in iframe: ' + payload.selector);
+              return Promise.resolve(globalThis.__AutoDomRuntime.applyFrameworkSafeValue(el, payload.value, ifr.contentDocument));
+            }
+            if (action === 'frameClick') {
+              const ifr = document.querySelectorAll('iframe')[payload.frameIndex - 1];
+              if (!ifr || !ifr.contentDocument) throw new Error('Iframe #' + payload.frameIndex + ' unavailable');
+              const el = ifr.contentDocument.querySelector(payload.selector);
+              if (!el) throw new Error('Element not found in iframe: ' + payload.selector);
+              el.click();
+              return Promise.resolve(true);
+            }
+            return window.__autodomNativeBridge.rpc(${JSONObject.quote(token)}, action, payload);
+          };
+          globalThis.__AutoDomOverlay.clearLayer('dryrun-layer', document);
+          globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);
+          return await globalThis.__AutoDomRuntime.executeScript(${JSONObject.quote(job.optString("script"))}, {
+            doc: document,
+            isDryRun: false,
+            submitGuard: ${job.optBoolean("submitGuard", true)},
+            rawData: ${JSONObject.quote(job.optString("rawData"))},
+            initialState: $initialState,
+            hostRpc
+          });
+        """.trimIndent()
+
+        uiHandler.post {
+            if (!drawerOpen) tab.webView.requestFocus()
+        }
+
+        evalAsyncInWebView(tab.webView, js) { ok, valJson, errMsg ->
+            uiHandler.postDelayed({
+                tab.executingJob = false
+                val latest = jobStore.getJob(jobId)
+                if (latest != null && !tab.aborted) {
+                    if (tab.navigatedDuringRun || tab.reloadedDuringRun) {
+                        if (latest.optBoolean("persistent") && !tab.reloadedDuringRun) {
+                            jobStore.setStatus(jobId, "waiting_reload", active = true, currentStep = "Waiting for reload…")
+                            emitStateUpdate()
+                            jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+                        }
+                    } else if (!ok) {
+                        jobStore.setStatus(jobId, "error", active = false, currentStep = "Error: $errMsg", logMessage = "Error: $errMsg")
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        emitStateUpdate()
+                        jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+                    } else {
+                        val res = try { JSONObject(valJson) } catch (_: Exception) { JSONObject() }
+                        if (res.optBoolean("aborted", false)) {
+                            jobStore.setStatus(jobId, "stopped", active = false, currentStep = "Stopped", logMessage = "Stopped")
+                        } else if (!res.optBoolean("ok", true)) {
+                            val err = res.optString("error", "Script error")
+                            jobStore.setStatus(jobId, "error", active = false, currentStep = "Error: $err", logMessage = "Error: $err")
+                        } else {
+                            val done = latest.optJSONArray("completedKeys")?.length() ?: 0
+                            val total = latest.optInt("totalCount", 0)
+                            val label = if (total > 0) "$done / $total" else "$done"
+                            jobStore.setStatus(
+                                jobId,
+                                "completed",
+                                active = false,
+                                currentStep = "Completed ($label records)",
+                                logMessage = "Finished ($label)"
+                            )
+                        }
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        emitStateUpdate()
+                        jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+                    }
+                }
+                tab.pendingResumeJobId?.let { nextId ->
+                    scheduleJobResume(tab, nextId, 260L)
+                }
+            }, 160L)
+        }
+    }
+
+    private fun emergencyStop(targetTabId: String? = null) {
+        val list = if (targetTabId != null) listOfNotNull(tabs[targetTabId]) else tabs.values.toList()
+        for (tab in list) {
+            tab.aborted = true
+            tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
+            tab.resumeRunnable = null
+            tab.submitGuardRpcId?.let { rpcId ->
+                tab.submitGuardRpcId = null
+                resolvePageRpc(tab.webView, rpcId, null, JSONObject.quote("abort"))
+            }
+            val stopped = jobStore.stopAllActiveForTab(tab.id, "Stopped by Kill Switch")
+            uiHandler.post {
+                tab.webView.evaluateJavascript(
+                    """
+                    globalThis.__autodomAbortSignal = true;
+                    if (globalThis.__autodomActiveTimers) {
+                      for (const t of globalThis.__autodomActiveTimers) clearTimeout(t);
+                      globalThis.__autodomActiveTimers.clear();
+                    }
+                    """.trimIndent(),
+                    null
+                )
+            }
+            if (stopped.isNotEmpty()) {
+                renderPageHud(tab, jobStore.getHudSnapshot(stopped[0].getString("id")))
+            }
+        }
+        emitStateUpdate()
+        sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "All automation stopped"))
+    }
+
+    private fun resolvePageRpc(webView: WebView, rpcId: Int, err: String?, resultJson: String) {
+        val errArg = if (err != null) JSONObject.quote(err) else "null"
+        uiHandler.post {
+            webView.evaluateJavascript("window.__autodomOnPageRpc && window.__autodomOnPageRpc($rpcId, $errArg, $resultJson);", null)
+        }
+    }
+
+    private fun getShellState(): JSONObject {
+        val activeTab = activeTabId?.let { tabs[it] }
+        val tabsArr = JSONArray()
+        for (id in tabOrder) {
+            val t = tabs[id] ?: continue
+            val activeJob = t.activeJobId?.let { jobStore.getJob(it) }
+            tabsArr.put(JSONObject().apply {
+                put("id", t.id)
+                put("title", t.title)
+                put("url", t.url)
+                put("isLoading", t.isLoading)
+                put("desktopMode", t.desktopMode)
+                put("canGoBack", t.webView.canGoBack())
+                put("canGoForward", t.webView.canGoForward())
+                put("hasActiveJob", activeJob?.optBoolean("active", false) == true)
+            })
+        }
+
+        val currentJob = activeTab?.activeJobId?.let { jobStore.getJob(it) }
+            ?: activeTab?.let { jobStore.findLatestJobForScope(it.url) }
+        val siteCredsCount = activeTab?.let { vaultStore.listCredentials(it.url).length() } ?: 0
+
+        return JSONObject().apply {
+            put("homeUrl", demoServer.baseUrl)
+            put("drawerOpen", drawerOpen)
+            put("drawerWidth", 450)
+            put("activeTabId", activeTabId)
+            put("tabs", tabsArr)
+            if (activeTab != null) {
+                put("activeTab", JSONObject().apply {
+                    put("id", activeTab.id)
+                    put("url", activeTab.url)
+                    put("title", activeTab.title)
+                    put("isLoading", activeTab.isLoading)
+                    put("desktopMode", activeTab.desktopMode)
+                    put("xrayVisible", activeTab.xrayVisible)
+                    put("lastInspection", activeTab.lastInspection ?: JSONObject.NULL)
+                    put("siteCredentialsCount", siteCredsCount)
+                })
+            }
+            put("activeJob", currentJob ?: JSONObject.NULL)
+            val pending = pendingSaveCredential
+            if (pending != null) {
+                put(
+                    "pendingSaveCredential",
+                    JSONObject()
+                        .put("origin", pending.optString("origin"))
+                        .put("username", pending.optString("username"))
+                        .put("label", pending.optString("label"))
+                )
+            } else {
+                put("pendingSaveCredential", JSONObject.NULL)
+            }
+        }
+    }
+
+    private fun emitStateUpdate() {
+        sendToShell("shell:state-updated", getShellState())
+    }
+
+    private fun sendToShell(channel: String, payload: Any?) {
+        val dataJson = when (payload) {
+            null -> "null"
+            is JSONObject, is JSONArray -> payload.toString()
+            else -> JSONObject.quote(payload.toString())
+        }
+        uiHandler.post {
+            shellWebView.evaluateJavascript(
+                "window.__autodomOnHostEvent && window.__autodomOnHostEvent(${JSONObject.quote(channel)}, $dataJson);",
+                null
+            )
+        }
+    }
+
+    private fun resolveShellRequest(reqId: Int, err: String?, resultJson: String) {
+        val errArg = if (err != null) JSONObject.quote(err) else "null"
+        uiHandler.post {
+            shellWebView.evaluateJavascript(
+                "window.__autodomOnHostResponse && window.__autodomOnHostResponse($reqId, $errArg, $resultJson);",
+                null
+            )
+        }
+    }
+
+    inner class ShellHostBridge {
+        @JavascriptInterface
+        fun updateChromeHeight(heightCss: Int) {
+            if (heightCss in 40..320 && heightCss != chromeHeightDp) {
+                chromeHeightDp = heightCss
+                uiHandler.post { updateLayoutBounds() }
+            }
+        }
+
+        @JavascriptInterface
+        fun invoke(reqId: Int, method: String, payloadJson: String) {
+            uiHandler.post {
+                try {
+                    val payload = if (payloadJson == "null" || payloadJson.isBlank()) null else payloadJson
+                    when (method) {
+                        "shell:get-state" -> resolveShellRequest(reqId, null, getShellState().toString())
+                        "shell:new-tab" -> {
+                            val url = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: demoServer.baseUrl
+                            val tab = createTab(url, makeActive = true)
+                            resolveShellRequest(reqId, null, JSONObject.quote(tab.id))
+                        }
+                        "shell:close-tab" -> {
+                            val tabId = JSONObject("{\"v\":$payload}").optString("v")
+                            closeTab(tabId)
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:switch-tab" -> {
+                            val tabId = JSONObject("{\"v\":$payload}").optString("v")
+                            switchTab(tabId)
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:navigate" -> {
+                            val raw = JSONObject("{\"v\":$payload}").optString("v")
+                            val tab = activeTabId?.let { tabs[it] }
+                            tab?.webView?.loadUrl(normalizeUrl(raw))
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:go-back" -> {
+                            activeTabId?.let { tabs[it]?.webView }?.let { if (it.canGoBack()) it.goBack() }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:go-forward" -> {
+                            activeTabId?.let { tabs[it]?.webView }?.let { if (it.canGoForward()) it.goForward() }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:reload" -> {
+                            activeTabId?.let { tabs[it]?.webView?.reload() }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:toggle-desktop-mode" -> {
+                            val tab = activeTabId?.let { tabs[it] }
+                            if (tab == null) {
+                                resolveShellRequest(reqId, null, "false")
+                            } else {
+                                tab.desktopMode = !tab.desktopMode
+                                applyPageWebSettings(tab)
+                                tab.webView.reload()
+                                emitStateUpdate()
+                                resolveShellRequest(reqId, null, tab.desktopMode.toString())
+                            }
+                        }
+                        "shell:set-drawer" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            if (obj.has("open")) drawerOpen = obj.optBoolean("open")
+                            updateLayoutBounds()
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, JSONObject().put("drawerOpen", drawerOpen).toString())
+                        }
+                        "autodom:inspect" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val showXRay = obj.optBoolean("showXRay", true)
+                            val tabId = activeTabId ?: throw IllegalStateException("No active tab")
+                            inspectTab(tabId, showXRay) { res, err ->
+                                if (err != null) resolveShellRequest(reqId, err, "null")
+                                else resolveShellRequest(reqId, null, res.toString())
+                            }
+                        }
+                        "autodom:toggle-xray" -> {
+                            val show = JSONObject("{\"v\":$payload}").optBoolean("v", false)
+                            val tab = activeTabId?.let { tabs[it] }
+                            if (tab == null) {
+                                resolveShellRequest(reqId, null, "false")
+                            } else if (!show) {
+                                tab.xrayVisible = false
+                                tab.webView.evaluateJavascript(
+                                    "if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);",
+                                    null
+                                )
+                                emitStateUpdate()
+                                resolveShellRequest(reqId, null, "true")
+                            } else {
+                                inspectTab(tab.id, true) { _, err ->
+                                    if (err != null) resolveShellRequest(reqId, err, "false")
+                                    else resolveShellRequest(reqId, null, "true")
+                                }
+                            }
+                        }
+                        "autodom:flash-field" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val sel = obj.optString("selector")
+                            val frameIdx = obj.optInt("frameIndex", 0)
+                            val tab = activeTabId?.let { tabs[it] }
+                            tab?.webView?.evaluateJavascript(
+                                """
+                                (() => {
+                                  if (!globalThis.__AutoDomOverlay) { $overlaySource }
+                                  const doc = $frameIdx > 0 ? document.querySelectorAll('iframe')[${frameIdx - 1}]?.contentDocument : document;
+                                  if (doc) globalThis.__AutoDomOverlay.flashElement(${JSONObject.quote(sel)}, doc);
+                                })();
+                                """.trimIndent(),
+                                null
+                            )
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "autodom:copy-text" -> {
+                            val txt = JSONObject("{\"v\":$payload}").optString("v")
+                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            cm.setPrimaryClip(ClipData.newPlainText("AutoDOM", txt))
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "autodom:dry-run" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val tabId = activeTabId ?: throw IllegalStateException("No active tab")
+                            runDryRun(tabId, obj) { res, err ->
+                                if (err != null) resolveShellRequest(reqId, err, "null")
+                                else resolveShellRequest(reqId, null, res.toString())
+                            }
+                        }
+                        "autodom:clear-overlays" -> {
+                            val tab = activeTabId?.let { tabs[it] }
+                            if (tab != null) {
+                                tab.xrayVisible = false
+                                tab.webView.evaluateJavascript(
+                                    """
+                                    if (globalThis.__AutoDomOverlay) {
+                                      globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);
+                                      globalThis.__AutoDomOverlay.clearLayer('dryrun-layer', document);
+                                      globalThis.__AutoDomOverlay.clearLayer('hud-layer', document);
+                                    }
+                                    """.trimIndent(),
+                                    null
+                                )
+                                emitStateUpdate()
+                            }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "autodom:start-job" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val tab = activeTabId?.let { tabs[it] } ?: throw IllegalStateException("No active tab")
+                            val job = jobStore.createJob(
+                                tabId = tab.id,
+                                url = tab.url,
+                                scopeMode = obj.optString("scopeMode", "origin"),
+                                script = obj.optString("script", ""),
+                                rawData = obj.optString("rawData", ""),
+                                submitGuard = obj.optBoolean("submitGuard", true),
+                                errorMode = obj.optString("errorMode", "continue"),
+                                persistent = obj.optBoolean("persistent", false)
+                            )
+                            tab.activeJobId = job.getString("id")
+                            emitStateUpdate()
+                            sendToShell("autodom:job-updated", job)
+                            executeTabJob(tab.id, job.getString("id"))
+                            resolveShellRequest(reqId, null, job.toString())
+                        }
+                        "autodom:pause-job" -> {
+                            val tab = activeTabId?.let { tabs[it] }
+                            val jobId = tab?.activeJobId
+                            if (tab != null && jobId != null) {
+                                tab.webView.evaluateJavascript("globalThis.__autodomPauseSignal = true;", null)
+                                val j = jobStore.setStatus(jobId, "paused", active = true, currentStep = "Paused", logMessage = "Paused")
+                                renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                                emitStateUpdate()
+                                j?.let { sendToShell("autodom:job-updated", it) }
+                                resolveShellRequest(reqId, null, j?.toString() ?: "null")
+                            } else {
+                                resolveShellRequest(reqId, null, "null")
+                            }
+                        }
+                        "autodom:resume-job" -> {
+                            val tab = activeTabId?.let { tabs[it] }
+                            val jobId = tab?.activeJobId
+                            if (tab != null && jobId != null) {
+                                tab.webView.evaluateJavascript("globalThis.__autodomPauseSignal = false;", null)
+                                if (tab.executingJob) {
+                                    val j = jobStore.setStatus(jobId, "running", active = true, currentStep = "Resumed…", logMessage = "Resumed")
+                                    renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                                    emitStateUpdate()
+                                    j?.let { sendToShell("autodom:job-updated", it) }
+                                    resolveShellRequest(reqId, null, j?.toString() ?: "null")
+                                } else {
+                                    executeTabJob(tab.id, jobId)
+                                    resolveShellRequest(reqId, null, jobStore.getJob(jobId)?.toString() ?: "null")
+                                }
+                            } else {
+                                resolveShellRequest(reqId, null, "null")
+                            }
+                        }
+                        "autodom:confirm-submit" -> {
+                            val tab = activeTabId?.let { tabs[it] }
+                            val rpcId = tab?.submitGuardRpcId
+                            if (tab != null && rpcId != null) {
+                                tab.submitGuardRpcId = null
+                                tab.activeJobId?.let { jobId ->
+                                    jobStore.setStatus(jobId, "running", active = true, currentStep = "Submit approved…", logMessage = "Submit Guard approved")
+                                    renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                                    emitStateUpdate()
+                                    jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+                                }
+                                resolvePageRpc(tab.webView, rpcId, null, JSONObject.quote("proceed"))
+                                resolveShellRequest(reqId, null, "true")
+                            } else {
+                                resolveShellRequest(reqId, null, "false")
+                            }
+                        }
+                        "autodom:stop-all" -> {
+                            emergencyStop(activeTabId)
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "autodom:clear-job" -> {
+                            val jobId = JSONObject("{\"v\":$payload}").optString("v")
+                            val ok = jobStore.clearJob(jobId)
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, ok.toString())
+                        }
+                        "recipes:list" -> resolveShellRequest(reqId, null, recipeStore.listRecipes().toString())
+                        "recipes:save" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val saved = recipeStore.saveRecipe(obj)
+                            resolveShellRequest(reqId, null, saved.toString())
+                        }
+                        "recipes:delete" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            resolveShellRequest(reqId, null, recipeStore.deleteRecipe(id).toString())
+                        }
+                        "recipes:export-file" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val clean = JSONObject(obj.toString()).apply {
+                                put("format", "autodom-recipe")
+                                put("version", 1)
+                            }
+                            pendingExportJson = clean.toString(2)
+                            val slug = obj.optString("name", "workflow").lowercase().replace(Regex("[^a-z0-9]+"), "-").trim('-')
+                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = "application/json"
+                                putExtra(Intent.EXTRA_TITLE, "${slug.ifEmpty { "workflow" }}.autodom.json")
+                            }
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQ_EXPORT_RECIPE)
+                            resolveShellRequest(reqId, null, JSONObject().put("canceled", false).toString())
+                        }
+                        "vault:list" -> {
+                            val originFilter = payload?.let { JSONObject("{\"v\":$it}").optString("v") }
+                            resolveShellRequest(reqId, null, vaultStore.listCredentials(originFilter).toString())
+                        }
+                        "vault:save" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val saved = vaultStore.saveCredential(obj)
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, saved.toString())
+                        }
+                        "vault:delete" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            val ok = vaultStore.deleteCredential(id)
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, ok.toString())
+                        }
+                        "vault:get-settings" -> resolveShellRequest(reqId, null, vaultStore.getSettings().toString())
+                        "vault:update-settings" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            resolveShellRequest(reqId, null, vaultStore.updateSettings(obj).toString())
+                        }
+                        "vault:autofill" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            val tab = activeTabId?.let { tabs[it] }
+                            val all = vaultStore.listCredentials()
+                            var match: JSONObject? = null
+                            for (i in 0 until all.length()) {
+                                val c = all.getJSONObject(i)
+                                if (c.optString("id") == id) {
+                                    match = c
+                                    break
+                                }
+                            }
+                            if (tab == null || match == null) {
+                                resolveShellRequest(reqId, null, JSONObject().put("filled", false).toString())
+                            } else {
+                                val cred = match
+                                val js = """
+                                  if (!globalThis.__AutoDomAutofill) { $autofillSource }
+                                  if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.clearLayer('autofill-layer', document);
+                                  return globalThis.__AutoDomAutofill.autofillCredentials($cred, document);
+                                """.trimIndent()
+                                evalAsyncInWebView(tab.webView, js) { ok, valJson, _ ->
+                                    resolveShellRequest(reqId, null, if (ok) valJson else "{\"filled\":false}")
+                                }
+                            }
+                        }
+                        "vault:save-pending" -> {
+                            val pending = pendingSaveCredential
+                            if (pending == null) {
+                                resolveShellRequest(reqId, null, "null")
+                            } else {
+                                val saved = vaultStore.saveCredential(pending)
+                                pendingSaveCredential = null
+                                emitStateUpdate()
+                                resolveShellRequest(reqId, null, saved.toString())
+                            }
+                        }
+                        "vault:dismiss-pending" -> {
+                            pendingSaveCredential = null
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        else -> resolveShellRequest(reqId, null, "null")
+                    }
+                } catch (e: Exception) {
+                    resolveShellRequest(reqId, e.message ?: "Error", "null")
+                }
+            }
+        }
+    }
+
+    inner class PageHostBridge(private val tabId: String) {
+        @JavascriptInterface
+        fun evalComplete(evalId: Int, ok: Boolean, valJson: String, errMsg: String) {
+            val cb = evalCallbacks.remove(evalId) ?: return
+            cb(ok, valJson, errMsg)
+        }
+
+        @JavascriptInterface
+        fun loginCapture(token: String, payloadJson: String) {
+            uiHandler.post {
+                val tab = tabs[tabId] ?: return@post
+                if (tab.loginToken != token) return@post
+                if (!vaultStore.getSettings().optBoolean("offerSave", true)) return@post
+                val payload = try { JSONObject(payloadJson) } catch (_: Exception) { return@post }
+                val password = payload.optString("password", "")
+                val username = payload.optString("username", "")
+                val origin = payload.optString("origin", "")
+                if (password.isEmpty() || origin.isEmpty()) return@post
+                if (vaultStore.hasMatchingCredential(origin, username, password)) return@post
+                pendingSaveCredential = payload
+                emitStateUpdate()
+            }
+        }
+
+        @JavascriptInterface
+        fun rpc(rpcId: Int, token: String, action: String, payloadJson: String) {
+            uiHandler.post {
+                val tab = tabs[tabId]
+                if (tab == null || tab.activeToken != token) {
+                    resolvePageRpc(tab?.webView ?: shellWebView, rpcId, "Unauthorized AutoDOM token", "null")
+                    return@post
+                }
+                val jobId = tab.activeJobId
+                if (jobId == null) {
+                    resolvePageRpc(tab.webView, rpcId, null, "null")
+                    return@post
+                }
+                val payload = try { JSONObject(payloadJson) } catch (_: Exception) { JSONObject() }
+
+                when (action) {
+                    "getState" -> resolvePageRpc(tab.webView, rpcId, null, jobStore.getJob(jobId)?.toString() ?: "null")
+                    "setTotal" -> {
+                        val j = jobStore.setTotal(jobId, payload.optInt("totalCount", 0))
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                        resolvePageRpc(tab.webView, rpcId, null, j?.toString() ?: "null")
+                    }
+                    "markCompleted" -> {
+                        val j = jobStore.markCompleted(jobId, payload.optString("key"), payload.optJSONObject("meta"))
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                        emitStateUpdate()
+                        resolvePageRpc(tab.webView, rpcId, null, j?.toString() ?: "null")
+                    }
+                    "markFailed" -> {
+                        val key = payload.optString("key")
+                        var j = jobStore.markFailed(jobId, key, payload.optString("reason", "Failed"))
+                        if (j != null && j.optString("errorMode") == "pause") {
+                            tab.webView.evaluateJavascript("globalThis.__autodomPauseSignal = true;", null)
+                            j = jobStore.setStatus(jobId, "paused", active = true, currentStep = "Paused on error ($key)", logMessage = "Paused on error")
+                        }
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                        emitStateUpdate()
+                        resolvePageRpc(tab.webView, rpcId, null, j?.toString() ?: "null")
+                    }
+                    "setStep" -> {
+                        val j = jobStore.setStep(jobId, payload.optString("currentStep"))
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                        resolvePageRpc(tab.webView, rpcId, null, j?.toString() ?: "null")
+                    }
+                    "saveCheckpoint" -> {
+                        val j = jobStore.saveCheckpoint(jobId, payload.optJSONObject("patch"))
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                        resolvePageRpc(tab.webView, rpcId, null, j?.toString() ?: "null")
+                    }
+                    "log" -> {
+                        val j = jobStore.appendLog(jobId, payload.optString("message"))
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                        resolvePageRpc(tab.webView, rpcId, null, j?.toString() ?: "null")
+                    }
+                    "toast" -> {
+                        sendToShell("autodom:toast", JSONObject().put("message", payload.optString("message")))
+                        resolvePageRpc(tab.webView, rpcId, null, "true")
+                    }
+                    "pauseSubmitGuard" -> {
+                        val lbl = payload.optString("label", payload.optString("selector"))
+                        val j = jobStore.setStatus(
+                            jobId,
+                            "submit_guard",
+                            active = true,
+                            currentStep = "Paused before Submit: $lbl",
+                            logMessage = "Submit Guard paused before \"$lbl\""
+                        )
+                        tab.submitGuardRpcId = rpcId
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        emitStateUpdate()
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                    }
+                    else -> resolvePageRpc(tab.webView, rpcId, null, "null")
+                }
+            }
+        }
+
+        @JavascriptInterface
+        fun hudAction(token: String, action: String, payloadJson: String) {
+            uiHandler.post {
+                val tab = tabs[tabId] ?: return@post
+                if (tab.hudToken != token) return@post
+                val payload = try { JSONObject(payloadJson) } catch (_: Exception) { JSONObject() }
+
+                when (action) {
+                    "stopJob" -> emergencyStop(tab.id)
+                    "confirmSubmit" -> {
+                        val rpcId = tab.submitGuardRpcId ?: return@post
+                        tab.submitGuardRpcId = null
+                        tab.activeJobId?.let { jobId ->
+                            jobStore.setStatus(jobId, "running", active = true, currentStep = "Submitting…", logMessage = "Approved via HUD")
+                            renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                            emitStateUpdate()
+                        }
+                        resolvePageRpc(tab.webView, rpcId, null, JSONObject.quote("proceed"))
+                    }
+                    "xraySelect" -> {
+                        drawerOpen = true
+                        updateLayoutBounds()
+                        emitStateUpdate()
+                        sendToShell("autodom:xray-selected", payload)
+                    }
+                    "pauseJob" -> {
+                        val jobId = tab.activeJobId ?: return@post
+                        tab.webView.evaluateJavascript("globalThis.__autodomPauseSignal = true;", null)
+                        val j = jobStore.setStatus(jobId, "paused", active = true, currentStep = "Paused", logMessage = "Paused via HUD")
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        emitStateUpdate()
+                        j?.let { sendToShell("autodom:job-updated", it) }
+                    }
+                    "resumeJob" -> {
+                        val jobId = tab.activeJobId ?: return@post
+                        tab.webView.evaluateJavascript("globalThis.__autodomPauseSignal = false;", null)
+                        if (tab.executingJob) {
+                            val j = jobStore.setStatus(jobId, "running", active = true, currentStep = "Resumed…")
+                            renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                            emitStateUpdate()
+                            j?.let { sendToShell("autodom:job-updated", it) }
+                        } else {
+                            executeTabJob(tab.id, jobId)
+                        }
+                    }
+                    "autofillCredential" -> {
+                        val id = payload.optString("id")
+                        val all = vaultStore.listCredentials()
+                        for (i in 0 until all.length()) {
+                            val c = all.getJSONObject(i)
+                            if (c.optString("id") == id) {
+                                fillTabCredential(tab, c)
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

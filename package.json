@@ -1,0 +1,32 @@
+{
+  "name": "autodom-browser",
+  "version": "0.1.0",
+  "description": "AutoDOM Browser — Lightweight AI-native form & portal automation browser",
+  "main": "src/main/index.js",
+  "scripts": {
+    "start": "env -u ELECTRON_RUN_AS_NODE electron .",
+    "prepare:mobile": "node scripts/prepare-mobile-assets.js",
+    "build:apk": "node scripts/build-apk.js",
+    "test": "node --test tests/*.test.js",
+    "test:e2e": "node tests/e2e-electron.js",
+    "test:all": "npm test && npm run test:e2e"
+  },
+  "keywords": [
+    "electron",
+    "browser",
+    "automation",
+    "dom-distiller",
+    "forms"
+  ],
+  "license": "MIT",
+  "author": "Anoop Sunarthy",
+  "homepage": "https://github.com/Herookie7/AutoDOM-Browser#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Herookie7/AutoDOM-Browser.git"
+  },
+  "devDependencies": {
+    "electron": "^45.6.1",
+    "jsdom": "^26.1.0"
+  }
+}
