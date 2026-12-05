@@ -159,9 +159,98 @@ function startDemoServer(options = {}) {
       req.on('end', () => {
         const form = parseFormBody(body);
         const user = form.username || 'user';
-        res.writeHead(302, { Location: `/portal/login?user=${encodeURIComponent(user)}` });
+        res.writeHead(302, {
+          'Set-Cookie': 'autodom_sess=portal_token_42; Path=/; HttpOnly',
+          Location: `/portal/login?user=${encodeURIComponent(user)}`,
+        });
         res.end();
       });
+      return;
+    }
+
+    if (pathname === '/portal/files') {
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Set-Cookie': 'autodom_sess=portal_token_42; Path=/; HttpOnly',
+      });
+      res.end(renderFilesPortal());
+      return;
+    }
+
+    if (pathname.startsWith('/files/')) {
+      const cookieHeader = String(req.headers.cookie || '');
+      if (!cookieHeader.includes('autodom_sess=portal_token_42')) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('403 Forbidden: Missing portal session cookie');
+        return;
+      }
+      const name = pathname.slice('/files/'.length);
+      const mimeMap = {
+        'report.pdf': 'application/pdf',
+        'grades.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        'export.csv': 'text/csv; charset=utf-8',
+        'handbook.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'bundle.zip': 'application/zip',
+        'campus.png': 'image/png',
+        'idcard.jpg': 'image/jpeg',
+        'lecture.mp4': 'video/mp4',
+      };
+      const mime = mimeMap[name];
+      if (!mime) {
+        res.writeHead(404, { 'Content-Type': 'text/plain' });
+        res.end('Not found');
+        return;
+      }
+      // Deterministic ~160 KB payload so multi-part 8x Range chunking exercises parallel parts cleanly
+      const size = 160 * 1024;
+      const buf = Buffer.alloc(size);
+      const seed = Buffer.from(`AUTODOM-PORTAL-FILE:${name}:OK\n`);
+      for (let off = 0; off < size; off += seed.length) {
+        seed.copy(buf, off, 0, Math.min(seed.length, size - off));
+      }
+
+      if (req.method === 'HEAD') {
+        res.writeHead(200, {
+          'Content-Type': mime,
+          'Content-Length': String(size),
+          'Accept-Ranges': 'bytes',
+          'Content-Disposition': `attachment; filename="${name}"`,
+        });
+        res.end();
+        return;
+      }
+
+      const rangeHeader = String(req.headers.range || '');
+      if (rangeHeader.startsWith('bytes=')) {
+        const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+        if (m) {
+          const start = parseInt(m[1], 10);
+          const end = m[2] ? Math.min(size - 1, parseInt(m[2], 10)) : size - 1;
+          if (start >= size || start > end) {
+            res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+            res.end();
+            return;
+          }
+          const slice = buf.subarray(start, end + 1);
+          res.writeHead(206, {
+            'Content-Type': mime,
+            'Content-Length': String(slice.length),
+            'Content-Range': `bytes ${start}-${end}/${size}`,
+            'Accept-Ranges': 'bytes',
+            'Content-Disposition': `attachment; filename="${name}"`,
+          });
+          res.end(slice);
+          return;
+        }
+      }
+
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Length': String(size),
+        'Accept-Ranges': 'bytes',
+        'Content-Disposition': `attachment; filename="${name}"`,
+      });
+      res.end(buf);
       return;
     }
 
@@ -419,6 +508,18 @@ function renderStartPage(homeData = {}) {
         <div class="chips">
           <span class="chip">Save Password</span>
           <span class="chip">Autofill</span>
+        </div>
+      </a>
+
+      <a class="portal-card" href="/portal/files">
+        <div class="card-head">
+          <span class="card-title">Authenticated Reports &amp; Files</span>
+          <span class="card-arrow">Open →</span>
+        </div>
+        <div class="card-desc">Cookie-gated portal docs &amp; media (.pdf, .xlsx, .csv, .mp4) with 8-part byte-range resume.</div>
+        <div class="chips">
+          <span class="chip">Page Files</span>
+          <span class="chip">8x Multi-Part</span>
         </div>
       </a>
     </div>
@@ -728,6 +829,47 @@ function renderLoginPortal(loggedUser) {
       </div>
       <button type="submit" id="login-submit">Sign In</button>
     </form>
+  </div>
+</body>
+</html>`;
+}
+
+function renderFilesPortal() {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Authenticated Portal Files</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #f5f6f8; color: #14161a; margin: 0; padding: 24px 16px; }
+    .card { max-width: 680px; margin: 0 auto; background: #fff; border: 1px solid #dfe2e8; border-radius: 10px; padding: 18px; }
+    h1 { font-size: 18px; margin: 0 0 8px; }
+    .file-list { display: grid; gap: 8px; margin-top: 12px; }
+    .file-row { display: flex; justify-content: space-between; align-items: center; padding: 8px 10px; border: 1px solid #e5e7eb; border-radius: 8px; }
+    a.dl-link { color: #4f46e5; font-weight: 600; text-decoration: none; }
+    .media-row { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Semester Reports &amp; Receipts</h1>
+    <p>Session cookie <code>autodom_sess</code> is active. Direct downloads and Page Files scanning both inherit this cookie.</p>
+    <div class="file-list">
+      <div class="file-row"><span>Fee Receipt PDF</span><a class="dl-link" href="/files/report.pdf" download="report.pdf">report.pdf</a></div>
+      <div class="file-row"><span>Grade Sheet XLSX</span><a class="dl-link" href="/files/grades.xlsx" download="grades.xlsx">grades.xlsx</a></div>
+      <div class="file-row"><span>Attendance CSV</span><a class="dl-link" href="/files/export.csv" download="export.csv">export.csv</a></div>
+      <div class="file-row"><span>Syllabus DOCX</span><a class="dl-link" href="/files/handbook.docx" download="handbook.docx">handbook.docx</a></div>
+      <div class="file-row"><span>Lab Archive ZIP</span><a class="dl-link" href="/files/bundle.zip" download="bundle.zip">bundle.zip</a></div>
+    </div>
+    <div class="media-row">
+      <a class="dl-link" href="/files/campus.png" download="campus.png">campus.png</a>
+      <a class="dl-link" href="/files/idcard.jpg" download="idcard.jpg">idcard.jpg</a>
+      <a class="dl-link" href="/files/lecture.mp4" download="lecture.mp4">lecture.mp4</a>
+    </div>
+    <ins class="adsbygoogle" data-ad-slot="9988" style="display:block;margin-top:12px;">
+      <a class="btn" href="https://ads.doubleclick.net/click">Sponsored Ad Button</a>
+    </ins>
   </div>
 </body>
 </html>`;

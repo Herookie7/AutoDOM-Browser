@@ -176,10 +176,19 @@
       clearHistory: (range) => invoke('browser:history-clear', range || 'all'),
 
       listDownloads: () => invoke('browser:downloads-list'),
+      startDownload: (item) => invoke('browser:downloads-start', item),
+      startBatchDownload: (items) => invoke('browser:downloads-batch', items),
+      pauseDownload: (id) => invoke('browser:downloads-pause', id),
+      resumeDownload: (id) => invoke('browser:downloads-resume', id),
+      retryDownload: (id) => invoke('browser:downloads-retry', id),
       openDownload: (id) => invoke('browser:downloads-open', id),
+      shareDownload: (id) => invoke('browser:downloads-share', id),
       showDownloadInFolder: null,
       deleteDownload: (id) => invoke('browser:downloads-delete', id),
       clearDownloads: () => invoke('browser:downloads-clear'),
+
+      listPageFiles: () => invoke('browser:page-files-list'),
+      scanPageFiles: () => invoke('browser:page-files-scan'),
 
       getShields: (url) => invoke('browser:shields-get', url || ''),
       setShields: (url, patch) => invoke('browser:shields-set', { url: url || '', patch: patch || {} }),

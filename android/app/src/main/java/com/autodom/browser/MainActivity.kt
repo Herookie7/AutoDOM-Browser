@@ -2,7 +2,6 @@ package com.autodom.browser
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -10,13 +9,13 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -30,6 +29,7 @@ import android.widget.LinearLayout
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
+import java.io.File
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -48,6 +48,8 @@ class MainActivity : Activity() {
         var containerId: String = "default",
         var blockedCount: Int = 0,
         var blockedPopupsCount: Int = 0,
+        val networkPageFiles: ConcurrentHashMap<String, JSONObject> = ConcurrentHashMap(),
+        var domPageFiles: JSONArray = JSONArray(),
         var xrayVisible: Boolean = false,
         var lastInspection: JSONObject? = null,
         var activeJobId: String? = null,
@@ -73,12 +75,15 @@ class MainActivity : Activity() {
     private lateinit var recipeStore: AndroidRecipeStore
     private lateinit var vaultStore: AndroidVaultStore
     private lateinit var browserDataStore: AndroidBrowserDataStore
+    private lateinit var downloadEngine: AndroidDownloadEngine
 
     private lateinit var distillerSource: String
     private lateinit var runtimeSource: String
     private lateinit var overlaySource: String
     private lateinit var autofillSource: String
     private lateinit var viewportFitSource: String
+    private lateinit var downloadUtilsSource: String
+    private lateinit var contentBlockerSource: String
 
     private lateinit var mobileUa: String
     private val desktopUa =
@@ -117,12 +122,22 @@ class MainActivity : Activity() {
         overlaySource = readAsset("autodom/core/overlay.js")
         autofillSource = readAsset("autodom/core/autofill.js")
         viewportFitSource = readAsset("autodom/core/viewport-fit.js")
+        downloadUtilsSource = readAsset("autodom/core/download-utils.js")
+        contentBlockerSource = readAsset("autodom/core/content-blocker.js")
         mobileUa = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
 
         jobStore = AndroidJobStore(this)
         recipeStore = AndroidRecipeStore(this)
         vaultStore = AndroidVaultStore(this)
         browserDataStore = AndroidBrowserDataStore(this)
+        downloadEngine = AndroidDownloadEngine(
+            this,
+            browserDataStore,
+            onUpdated = { arr -> sendToShell("browser:downloads-updated", arr) },
+            onToast = { msg, isWarn ->
+                sendToShell("autodom:toast", JSONObject().put("message", msg).apply { if (isWarn) put("type", "warn") })
+            }
+        )
         demoServer = LocalDemoServer().also { it.start() }
 
         rootContainer = FrameLayout(this).apply {
@@ -173,6 +188,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        downloadEngine.shutdown()
         demoServer.stop()
         for (tab in tabs.values) {
             tab.webView.destroy()
@@ -379,32 +395,20 @@ class MainActivity : Activity() {
                     JSONObject().put("activeMatchOrdinal", ordinal).put("matches", numberOfMatches)
                 )
             }
-            setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
                 try {
+                    val curTab = tabs[id]
                     val filename = URLUtil.guessFileName(url, contentDisposition, mimetype)
-                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-                    val req = DownloadManager.Request(Uri.parse(url)).apply {
-                        setMimeType(mimetype)
-                        addRequestHeader("User-Agent", userAgent)
-                        setTitle(filename)
-                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
-                    }
-                    dm.enqueue(req)
-                    browserDataStore.addDownload(
-                        JSONObject()
-                            .put("filename", filename)
-                            .put("url", url)
-                            .put("mimeType", mimetype ?: "")
-                            .put("totalBytes", contentLength.coerceAtLeast(0L))
-                            .put("receivedBytes", contentLength.coerceAtLeast(0L))
-                            .put("savePath", "${Environment.DIRECTORY_DOWNLOADS}/$filename")
-                            .put("state", "completed")
+                    downloadEngine.enqueue(
+                        url = url,
+                        filename = filename,
+                        mimeType = mimetype ?: "",
+                        referer = curTab?.url ?: "",
+                        userAgent = userAgent ?: "",
+                        isPrivate = curTab?.isPrivate == true
                     )
-                    sendToShell("browser:downloads-updated", browserDataStore.listDownloads())
-                    sendToShell("autodom:toast", JSONObject().put("message", "Downloading $filename"))
-                } catch (_: Exception) {
-                    sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "Download could not start"))
+                } catch (e: Exception) {
+                    sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", e.message ?: "Download could not start"))
                 }
             }
         }
@@ -460,6 +464,12 @@ class MainActivity : Activity() {
                     }
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
+                AndroidBrowserDataStore.detectDownloadableFromUrl(reqUrl)?.let { detected ->
+                    val prev = tab.networkPageFiles.putIfAbsent(reqUrl, detected)
+                    if (prev == null && tab.id == activeTabId) {
+                        uiHandler.post { emitStateUpdate() }
+                    }
+                }
                 return null
             }
 
@@ -471,6 +481,8 @@ class MainActivity : Activity() {
                 tab.lastInspection = null
                 tab.blockedCount = 0
                 tab.blockedPopupsCount = 0
+                tab.networkPageFiles.clear()
+                tab.domPageFiles = JSONArray()
                 tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
                 tab.resumeRunnable = null
                 emitStateUpdate()
@@ -489,6 +501,8 @@ class MainActivity : Activity() {
                 browserDataStore.recordVisit(tab.url, tab.title, tab.isPrivate)
                 applyPageWebSettings(tab)
                 applyViewportMode(tab)
+                syncShieldsCosmetic(tab)
+                scanTabPageFiles(tab.id) { emitStateUpdate() }
                 syncChromePillForTab(tab)
                 emitStateUpdate()
 
@@ -692,14 +706,117 @@ class MainActivity : Activity() {
         evalAsyncInWebView(tab.webView, js) { _, _, _ -> }
     }
 
+    private fun getTabPageFiles(tab: TabState?): JSONArray {
+        if (tab == null) return JSONArray()
+        val seen = HashSet<String>()
+        val out = JSONArray()
+        for (i in 0 until tab.domPageFiles.length()) {
+            val item = tab.domPageFiles.optJSONObject(i) ?: continue
+            val u = item.optString("url")
+            if (u.isNotEmpty() && seen.add(u)) out.put(item)
+        }
+        for ((u, item) in tab.networkPageFiles.entries) {
+            if (seen.add(u)) out.put(item)
+        }
+        return out
+    }
+
+    private fun scanTabPageFiles(tabId: String, callback: (JSONArray) -> Unit) {
+        val tab = tabs[tabId] ?: return callback(JSONArray())
+        val js = """
+          if (!globalThis.__AutoDomDownloadUtils) { $downloadUtilsSource }
+          return globalThis.__AutoDomDownloadUtils.extractPageFilesFromDocument(document, location.href);
+        """.trimIndent()
+        evalAsyncInWebView(tab.webView, js) { ok, valJson, _ ->
+            if (ok) {
+                try {
+                    tab.domPageFiles = JSONArray(valJson)
+                } catch (_: Exception) {
+                }
+            }
+            callback(getTabPageFiles(tab))
+        }
+    }
+
+    private fun syncShieldsCosmetic(tab: TabState) {
+        val shields = browserDataStore.getShieldsForOrigin(tab.url)
+        val enableBlock = shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("blockAdsTrackers", true)
+        val js = """
+          (() => {
+            let s = document.getElementById('__autodom-shields-cosmetic');
+            if (${if (enableBlock) "true" else "false"}) {
+              if (!s) {
+                s = document.createElement('style');
+                s.id = '__autodom-shields-cosmetic';
+                s.textContent = 'ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [data-ad-slot], [data-ad-client], iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"] { display: none !important; }';
+                (document.head || document.documentElement).appendChild(s);
+              }
+            } else if (s) {
+              s.remove();
+            }
+          })();
+        """.trimIndent()
+        uiHandler.post { tab.webView.evaluateJavascript(js, null) }
+    }
+
+    private fun openDownloadFile(id: String) {
+        val dl = browserDataStore.getDownload(id) ?: return
+        val path = dl.optString("savePath")
+        val file = File(path)
+        if (!file.exists()) {
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "File not found on disk"))
+            return
+        }
+        try {
+            val uri = DownloadFileProvider.uriForFile(this, file)
+            val mime = dl.optString("mimeType").ifBlank {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+            }
+            val intent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Open ${file.name}"))
+        } catch (_: Exception) {
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "No app available to open ${file.name}"))
+        }
+    }
+
+    private fun shareDownloadFile(id: String) {
+        val dl = browserDataStore.getDownload(id) ?: return
+        val path = dl.optString("savePath")
+        val file = File(path)
+        if (!file.exists()) {
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "File not found on disk"))
+            return
+        }
+        try {
+            val uri = DownloadFileProvider.uriForFile(this, file)
+            val mime = dl.optString("mimeType").ifBlank {
+                MimeTypeMap.getSingleton().getMimeTypeFromExtension(file.extension.lowercase()) ?: "*/*"
+            }
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(intent, "Share ${file.name}"))
+        } catch (_: Exception) {
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "Unable to share ${file.name}"))
+        }
+    }
+
     private fun inspectTab(tabId: String, showXRay: Boolean, callback: (JSONObject?, String?) -> Unit) {
         val tab = tabs[tabId] ?: return callback(null, "Tab not found")
         val token = tab.hudToken ?: UUID.randomUUID().toString().also { tab.hudToken = it }
+        val shields = browserDataStore.getShieldsForOrigin(tab.url)
+        val stripAds = shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("blockAdsTrackers", true)
         val js = """
+          if (!globalThis.__AutoDomContentBlocker) { $contentBlockerSource }
           if (!globalThis.__AutoDomDistiller) { $distillerSource }
           if (!globalThis.__AutoDomOverlay) { $overlaySource }
           const frames = [];
-          const mainRes = globalThis.__AutoDomDistiller.distillDocument(document, { url: location.href });
+          const mainRes = globalThis.__AutoDomDistiller.distillDocument(document, { url: location.href, stripAdsTrackers: $stripAds });
           mainRes.frameIndex = 0;
           mainRes.isMainFrame = true;
           mainRes.frameName = '';
@@ -711,7 +828,7 @@ class MainActivity : Activity() {
             try {
               const idoc = ifr.contentDocument;
               if (idoc) {
-                const sub = globalThis.__AutoDomDistiller.distillDocument(idoc, { url: ifr.src || location.href });
+                const sub = globalThis.__AutoDomDistiller.distillDocument(idoc, { url: ifr.src || location.href, stripAdsTrackers: $stripAds });
                 sub.frameIndex = idx + 1;
                 sub.isMainFrame = false;
                 sub.frameName = ifr.name || '';
@@ -1061,6 +1178,7 @@ class MainActivity : Activity() {
                     put("blockedPopupsCount", activeTab.blockedPopupsCount)
                     put("shieldsEnabled", activeShields?.optBoolean("shieldsEnabled", true) ?: true)
                     put("isBookmarked", isBookmarked)
+                    put("pageFilesCount", getTabPageFiles(activeTab).length())
                 })
             }
             put("activeJob", currentJob ?: JSONObject.NULL)
@@ -1590,16 +1708,94 @@ class MainActivity : Activity() {
                             resolveShellRequest(reqId, null, "true")
                         }
                         "browser:downloads-list" -> resolveShellRequest(reqId, null, browserDataStore.listDownloads().toString())
+                        "browser:downloads-start" -> {
+                            val item = JSONObject(payload ?: "{}")
+                            val curTab = activeTabId?.let { tabs[it] }
+                            val rec = downloadEngine.enqueue(
+                                url = item.optString("url"),
+                                filename = item.optString("filename"),
+                                mimeType = item.optString("mimeType"),
+                                referer = item.optString("referer").ifBlank { curTab?.url ?: "" },
+                                userAgent = if (curTab?.desktopMode == true) desktopUa else mobileUa,
+                                isPrivate = curTab?.isPrivate == true
+                            )
+                            resolveShellRequest(reqId, null, rec.toString())
+                        }
+                        "browser:downloads-batch" -> {
+                            val arr = JSONArray(payload ?: "[]")
+                            val curTab = activeTabId?.let { tabs[it] }
+                            val started = JSONArray()
+                            for (i in 0 until arr.length()) {
+                                val item = arr.optJSONObject(i) ?: continue
+                                val u = item.optString("url")
+                                if (u.isBlank()) continue
+                                try {
+                                    started.put(
+                                        downloadEngine.enqueue(
+                                            url = u,
+                                            filename = item.optString("filename"),
+                                            mimeType = item.optString("mimeType"),
+                                            referer = item.optString("referer").ifBlank { curTab?.url ?: "" },
+                                            userAgent = if (curTab?.desktopMode == true) desktopUa else mobileUa,
+                                            isPrivate = curTab?.isPrivate == true
+                                        )
+                                    )
+                                } catch (_: Exception) {
+                                }
+                            }
+                            resolveShellRequest(reqId, null, started.toString())
+                        }
+                        "browser:downloads-pause" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            val res = downloadEngine.pause(id)
+                            resolveShellRequest(reqId, null, res?.toString() ?: "null")
+                        }
+                        "browser:downloads-resume" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            val curTab = activeTabId?.let { tabs[it] }
+                            val ua = if (curTab?.desktopMode == true) desktopUa else mobileUa
+                            val res = downloadEngine.resume(id, curTab?.url ?: "", ua)
+                            resolveShellRequest(reqId, null, res?.toString() ?: "null")
+                        }
+                        "browser:downloads-retry" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            val curTab = activeTabId?.let { tabs[it] }
+                            val ua = if (curTab?.desktopMode == true) desktopUa else mobileUa
+                            val res = downloadEngine.retry(id, curTab?.url ?: "", ua)
+                            resolveShellRequest(reqId, null, res?.toString() ?: "null")
+                        }
                         "browser:downloads-open" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            openDownloadFile(id)
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:downloads-share" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            shareDownloadFile(id)
                             resolveShellRequest(reqId, null, "true")
                         }
                         "browser:downloads-delete" -> {
                             val id = JSONObject("{\"v\":$payload}").optString("v")
-                            resolveShellRequest(reqId, null, browserDataStore.deleteDownload(id).toString())
+                            resolveShellRequest(reqId, null, downloadEngine.cancel(id).toString())
                         }
                         "browser:downloads-clear" -> {
                             browserDataStore.clearDownloads()
                             resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:page-files-list" -> {
+                            val arr = getTabPageFiles(activeTabId?.let { tabs[it] })
+                            resolveShellRequest(reqId, null, arr.toString())
+                        }
+                        "browser:page-files-scan" -> {
+                            val tid = activeTabId
+                            if (tid == null) {
+                                resolveShellRequest(reqId, null, "[]")
+                            } else {
+                                scanTabPageFiles(tid) { arr ->
+                                    emitStateUpdate()
+                                    resolveShellRequest(reqId, null, arr.toString())
+                                }
+                            }
                         }
                         "browser:shields-get" -> {
                             val url = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: activeTabId?.let { tabs[it]?.url }
@@ -1608,7 +1804,10 @@ class MainActivity : Activity() {
                         "browser:shields-set" -> {
                             val obj = JSONObject(payload ?: "{}")
                             val next = browserDataStore.setShieldsForOrigin(obj.optString("url"), obj.optJSONObject("patch") ?: JSONObject())
-                            activeTabId?.let { tabs[it] }?.let { applyPageWebSettings(it) }
+                            activeTabId?.let { tabs[it] }?.let {
+                                applyPageWebSettings(it)
+                                syncShieldsCosmetic(it)
+                            }
                             emitStateUpdate()
                             resolveShellRequest(reqId, null, next.toString())
                         }

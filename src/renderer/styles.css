@@ -389,6 +389,68 @@ html, body {
 .menu-tile:hover { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .menu-tile.is-active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
 .hub-list { max-height: none; overflow: visible; }
+.menu-tile-badge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.pf-select-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.dl-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-inset);
+  overflow: hidden;
+  margin: 7px 0 4px;
+}
+.dl-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+  transition: width 0.14s linear;
+}
+.dl-progress-fill.is-done { background: var(--success, #16a34a); }
+.dl-progress-fill.is-paused { background: #d97706; }
+.dl-progress-fill.is-error { background: #dc2626; }
+.dl-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.dl-parts-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.pf-item-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+.pf-item-chk {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
 
 .tab-badge-pill {
   font-size: 10px;

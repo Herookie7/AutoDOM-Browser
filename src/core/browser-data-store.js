@@ -247,16 +247,57 @@
     }
 
     // Downloads
-    addDownload({ id, filename = 'download', url = '', mimeType = '', totalBytes = 0, receivedBytes = 0, savePath = '', state = 'in_progress' }) {
+    normalizeInterruptedDownloadsOnBoot() {
+      let changed = false;
+      for (const dl of this.downloads) {
+        if (dl && (dl.state === 'in_progress' || dl.state === 'queued')) {
+          dl.state = 'paused';
+          dl.speedBps = 0;
+          dl.updatedAt = Date.now();
+          changed = true;
+        }
+      }
+      if (changed) this.save();
+      return changed;
+    }
+
+    addDownload({
+      id,
+      filename = 'download',
+      url = '',
+      referer = '',
+      origin = '',
+      mimeType = '',
+      totalBytes = 0,
+      receivedBytes = 0,
+      savePath = '',
+      state = 'in_progress',
+      acceptRanges = false,
+      partsCount = 1,
+      parts = [],
+      speedBps = 0,
+      error = '',
+      isPrivate = false,
+      containerId = 'default',
+    }) {
       const record = {
         id: id || storage.generateId(),
         filename: String(filename || 'download'),
         url: String(url || ''),
+        referer: String(referer || ''),
+        origin: String(origin || normalizeOrigin(url || referer)),
         mimeType: String(mimeType || ''),
         totalBytes: Number(totalBytes) || 0,
         receivedBytes: Number(receivedBytes) || 0,
         savePath: String(savePath || ''),
         state: String(state || 'in_progress'),
+        acceptRanges: Boolean(acceptRanges),
+        partsCount: Math.max(1, Number(partsCount) || (Array.isArray(parts) && parts.length) || 1),
+        parts: Array.isArray(parts) ? parts.map((p) => ({ ...p })) : [],
+        speedBps: Number(speedBps) || 0,
+        error: String(error || ''),
+        isPrivate: Boolean(isPrivate),
+        containerId: String(containerId || 'default'),
         startedAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -266,21 +307,38 @@
       return { ...record };
     }
 
+    getDownload(id) {
+      const target = this.downloads.find((d) => d.id === id);
+      return target ? { ...target, parts: Array.isArray(target.parts) ? target.parts.map((p) => ({ ...p })) : [] } : null;
+    }
+
     updateDownload(id, patch = {}) {
       const target = this.downloads.find((d) => d.id === id);
       if (!target) return null;
       if (patch.filename !== undefined) target.filename = String(patch.filename);
+      if (patch.mimeType !== undefined) target.mimeType = String(patch.mimeType);
       if (patch.totalBytes !== undefined) target.totalBytes = Number(patch.totalBytes) || 0;
       if (patch.receivedBytes !== undefined) target.receivedBytes = Number(patch.receivedBytes) || 0;
       if (patch.savePath !== undefined) target.savePath = String(patch.savePath);
       if (patch.state !== undefined) target.state = String(patch.state);
+      if (patch.acceptRanges !== undefined) target.acceptRanges = Boolean(patch.acceptRanges);
+      if (patch.partsCount !== undefined) target.partsCount = Math.max(1, Number(patch.partsCount) || 1);
+      if (patch.parts !== undefined && Array.isArray(patch.parts)) {
+        target.parts = patch.parts.map((p) => ({ ...p }));
+      }
+      if (patch.speedBps !== undefined) target.speedBps = Number(patch.speedBps) || 0;
+      if (patch.error !== undefined) target.error = String(patch.error || '');
+      if (patch.referer !== undefined) target.referer = String(patch.referer || '');
       target.updatedAt = Date.now();
       this.save();
-      return { ...target };
+      return { ...target, parts: Array.isArray(target.parts) ? target.parts.map((p) => ({ ...p })) : [] };
     }
 
     listDownloads() {
-      return this.downloads.map((d) => ({ ...d }));
+      return this.downloads.map((d) => ({
+        ...d,
+        parts: Array.isArray(d.parts) ? d.parts.map((p) => ({ ...p })) : [],
+      }));
     }
 
     deleteDownload(id) {

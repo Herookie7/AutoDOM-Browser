@@ -24,6 +24,7 @@
     btnTabSwitcher: document.getElementById('btn-tab-switcher'),
     tabsCountNum: document.getElementById('tabs-count-num'),
     btnBrowserMenu: document.getElementById('btn-browser-menu'),
+    menuPageFilesDot: document.getElementById('menu-page-files-dot'),
     loadingBar: document.getElementById('loading-bar'),
     chromeNavControls: document.querySelector('.nav-controls'),
     chromeToolbarActions: document.getElementById('toolbar-actions'),
@@ -57,8 +58,10 @@
       bookmarks: document.getElementById('hub-view-bookmarks'),
       history: document.getElementById('hub-view-history'),
       downloads: document.getElementById('hub-view-downloads'),
+      'page-files': document.getElementById('hub-view-page-files'),
       shields: document.getElementById('hub-view-shields'),
     },
+    hubPageFilesBadge: document.getElementById('hub-page-files-badge'),
     btnMenuHome: document.getElementById('btn-menu-home'),
     btnMenuBookmark: document.getElementById('btn-menu-bookmark'),
     btnMenuFind: document.getElementById('btn-menu-find'),
@@ -70,6 +73,8 @@
     btnMenuBookmarks: document.getElementById('btn-menu-bookmarks'),
     btnMenuHistory: document.getElementById('btn-menu-history'),
     btnMenuDownloads: document.getElementById('btn-menu-downloads'),
+    btnMenuPageFiles: document.getElementById('btn-menu-page-files'),
+    menuPageFilesBadge: document.getElementById('menu-page-files-badge'),
     btnMenuShields: document.getElementById('btn-menu-shields'),
 
     btnHubNewTab: document.getElementById('btn-hub-new-tab'),
@@ -94,8 +99,16 @@
     btnHistClear: document.getElementById('btn-hist-clear'),
     histList: document.getElementById('hist-list'),
 
+    btnDlPageFiles: document.getElementById('btn-dl-page-files'),
     btnDlClear: document.getElementById('btn-dl-clear'),
+    dlQueueSummary: document.getElementById('dl-queue-summary'),
     dlList: document.getElementById('dl-list'),
+
+    btnPfScan: document.getElementById('btn-pf-scan'),
+    chkPfSelectAll: document.getElementById('chk-pf-select-all'),
+    btnPfDownloadSelected: document.getElementById('btn-pf-download-selected'),
+    pfFilterBtns: Array.from(document.querySelectorAll('[data-pf-filter]')),
+    pfList: document.getElementById('pf-list'),
 
     shieldOriginLabel: document.getElementById('shield-origin-label'),
     shieldBlockedStats: document.getElementById('shield-blocked-stats'),
@@ -429,6 +442,7 @@ for (const row of autodom.data) {
     if (tabName === 'bookmarks') refreshBookmarks();
     else if (tabName === 'history') refreshHistory();
     else if (tabName === 'downloads') refreshDownloads();
+    else if (tabName === 'page-files') refreshPageFiles(true);
     else if (tabName === 'shields') refreshShields();
     else if (tabName === 'tabs' && shellState) renderTabs(shellState);
   }
@@ -544,32 +558,103 @@ for (const row of autodom.data) {
     }
   }
 
+  function fmtBytes(n) {
+    if (window.__AutoDomDownloadUtils && window.__AutoDomDownloadUtils.formatBytes) {
+      return window.__AutoDomDownloadUtils.formatBytes(n);
+    }
+    const b = Number(n) || 0;
+    if (b <= 0) return '0 B';
+    if (b < 1024) return `${b} B`;
+    if (b < 1048576) return `${Math.round(b / 1024)} KB`;
+    return `${(b / 1048576).toFixed(1)} MB`;
+  }
+
+  function fmtSpeed(bps) {
+    if (window.__AutoDomDownloadUtils && window.__AutoDomDownloadUtils.formatSpeed) {
+      return window.__AutoDomDownloadUtils.formatSpeed(bps);
+    }
+    const b = Number(bps) || 0;
+    return b > 0 ? `${fmtBytes(b)}/s` : '';
+  }
+
   async function refreshDownloads() {
     if (!api.listDownloads) return;
     const rows = await api.listDownloads();
+    if (els.dlQueueSummary) {
+      const activeCnt = rows.filter((d) => d.state === 'in_progress' || d.state === 'queued').length;
+      const doneCnt = rows.filter((d) => d.state === 'completed').length;
+      const pausedCnt = rows.filter((d) => d.state === 'paused').length;
+      els.dlQueueSummary.textContent = rows.length
+        ? `${activeCnt} active · ${pausedCnt} paused · ${doneCnt} completed`
+        : 'Cookie-aware multi-part transfer queue';
+    }
     if (!rows || !rows.length) {
-      els.dlList.innerHTML = '<div class="empty-state">No downloads yet. Files saved from portals appear here.</div>';
+      els.dlList.innerHTML = '<div class="empty-state">No downloads yet. Files saved from portals or Page Files appear here.</div>';
       return;
     }
     els.dlList.innerHTML = '';
     for (const d of rows) {
-      const kb = d.totalBytes ? `${Math.round((d.receivedBytes || d.totalBytes) / 1024)} KB` : '';
+      const total = Number(d.totalBytes) || 0;
+      const received = Number(d.receivedBytes) || 0;
+      const pct = d.state === 'completed'
+        ? 100
+        : total > 0
+        ? Math.min(100, Math.round((received / total) * 100))
+        : 0;
+      const speedText = d.state === 'in_progress' ? fmtSpeed(d.speedBps) : '';
+      const sizeText = total > 0
+        ? (d.state === 'completed' ? fmtBytes(total) : `${fmtBytes(received)} / ${fmtBytes(total)}`)
+        : received > 0
+        ? fmtBytes(received)
+        : 'Sizing…';
+      const partsTag = d.partsCount > 1 ? `<span class="dl-parts-pill">${d.partsCount}x parts</span>` : '';
+      const fillCls =
+        d.state === 'completed'
+          ? 'is-done'
+          : d.state === 'paused'
+          ? 'is-paused'
+          : d.state === 'error' || d.state === 'interrupted'
+          ? 'is-error'
+          : '';
+
       const card = document.createElement('div');
       card.className = 'item-card';
+      card.dataset.dlId = d.id;
       card.innerHTML = `
         <div class="item-top">
           <span class="item-title">${escapeHtml(d.filename)}</span>
-          <span class="type-tag ${d.state === 'completed' ? 'req' : ''}">${escapeHtml(d.state)}</span>
+          <div class="btn-row-tight">
+            ${partsTag}
+            <span class="type-tag ${d.state === 'completed' ? 'req' : ''}">${escapeHtml(d.state)}</span>
+          </div>
         </div>
-        <div class="item-sub">${escapeHtml(d.savePath || d.url)} ${kb ? `· ${kb}` : ''}</div>
+        <div class="dl-progress-track"><div class="dl-progress-fill ${fillCls}" style="width:${pct}%"></div></div>
+        <div class="dl-meta-row">
+          <span>${escapeHtml(sizeText)}${speedText ? ` · <strong>${escapeHtml(speedText)}</strong>` : ''}</span>
+          <span>${total > 0 || d.state === 'completed' ? `${pct}%` : ''}</span>
+        </div>
+        <div class="item-sub">${escapeHtml(d.savePath || d.url)}</div>
+        ${d.error ? `<div class="item-sub" style="color:#dc2626;">${escapeHtml(d.error)}</div>` : ''}
         <div class="btn-row" style="margin-top:8px;">
-          ${api.openDownload ? '<button class="btn btn-xs btn-primary open-dl-btn" type="button">Open</button>' : ''}
-          ${api.showDownloadInFolder ? '<button class="btn btn-xs btn-secondary folder-dl-btn" type="button">Folder</button>' : ''}
+          ${(d.state === 'in_progress' || d.state === 'queued') && api.pauseDownload ? '<button class="btn btn-xs btn-secondary pause-dl-btn" type="button">Pause</button>' : ''}
+          ${d.state === 'paused' && api.resumeDownload ? '<button class="btn btn-xs btn-primary resume-dl-btn" type="button">Resume</button>' : ''}
+          ${(d.state === 'error' || d.state === 'interrupted') && api.retryDownload ? '<button class="btn btn-xs btn-primary retry-dl-btn" type="button">Retry</button>' : ''}
+          ${d.state === 'completed' && api.openDownload ? '<button class="btn btn-xs btn-primary open-dl-btn" type="button">Open</button>' : ''}
+          ${d.state === 'completed' && api.shareDownload ? '<button class="btn btn-xs btn-secondary share-dl-btn" type="button">Share</button>' : ''}
+          ${d.state === 'completed' && api.showDownloadInFolder ? '<button class="btn btn-xs btn-secondary folder-dl-btn" type="button">Folder</button>' : ''}
           <button class="btn btn-xs btn-secondary del-dl-btn" type="button">Remove</button>
         </div>
       `;
+      const pauseBtn = card.querySelector('.pause-dl-btn');
+      if (pauseBtn) pauseBtn.addEventListener('click', async () => { await api.pauseDownload(d.id); await refreshDownloads(); });
+      const resumeBtn = card.querySelector('.resume-dl-btn');
+      if (resumeBtn) resumeBtn.addEventListener('click', async () => { await api.resumeDownload(d.id); await refreshDownloads(); });
+      const retryBtn = card.querySelector('.retry-dl-btn');
+      if (retryBtn) retryBtn.addEventListener('click', async () => { await api.retryDownload(d.id); await refreshDownloads(); });
       const openBtn = card.querySelector('.open-dl-btn');
       if (openBtn) openBtn.addEventListener('click', () => api.openDownload(d.id));
+      const shareBtn = card.querySelector('.share-dl-btn');
+      if (shareBtn) shareBtn.addEventListener('click', () => api.shareDownload(d.id));
       const folderBtn = card.querySelector('.folder-dl-btn');
       if (folderBtn) folderBtn.addEventListener('click', () => api.showDownloadInFolder(d.id));
       card.querySelector('.del-dl-btn').addEventListener('click', async () => {
@@ -578,6 +663,90 @@ for (const row of autodom.data) {
       });
       els.dlList.appendChild(card);
     }
+  }
+
+  let activePfFilter = 'all';
+  let cachedPageFiles = [];
+  const selectedPageFileUrls = new Set();
+
+  function updatePageFilesBadges(count) {
+    const n = Number(count) || 0;
+    for (const el of [els.menuPageFilesDot, els.menuPageFilesBadge, els.hubPageFilesBadge]) {
+      if (!el) continue;
+      el.textContent = String(n);
+      el.classList.toggle('hidden', n <= 0);
+    }
+  }
+
+  function filterPageFileItems(rows) {
+    return (rows || []).filter((f) => {
+      if (activePfFilter === 'docs') return ['document', 'spreadsheet', 'archive', 'attachment'].includes(f.kind);
+      if (activePfFilter === 'media') return ['image', 'video'].includes(f.kind);
+      return true;
+    });
+  }
+
+  function renderPageFilesList() {
+    if (!els.pfList) return;
+    const filtered = filterPageFileItems(cachedPageFiles);
+    if (els.btnPfDownloadSelected) {
+      const checkedCount = filtered.filter((f) => selectedPageFileUrls.has(f.url)).length;
+      els.btnPfDownloadSelected.textContent = checkedCount > 0
+        ? `Download Selected (${checkedCount})`
+        : filtered.length > 0
+        ? `Download All (${filtered.length})`
+        : 'Download Selected';
+      els.btnPfDownloadSelected.disabled = filtered.length === 0;
+    }
+
+    if (!filtered.length) {
+      els.pfList.innerHTML = '<div class="empty-state">No downloadable files or media detected on this page yet. Tap Rescan after content loads.</div>';
+      return;
+    }
+
+    els.pfList.innerHTML = '';
+    for (const f of filtered) {
+      const card = document.createElement('div');
+      card.className = 'item-card';
+      const checked = selectedPageFileUrls.has(f.url);
+      const sizeStr = f.sizeBytes ? fmtBytes(f.sizeBytes) : '';
+      card.innerHTML = `
+        <div class="item-top">
+          <div class="pf-item-head">
+            <input type="checkbox" class="pf-item-chk" ${checked ? 'checked' : ''} aria-label="Select file" />
+            <span class="item-title">${escapeHtml(f.filename || f.label)}</span>
+          </div>
+          <div class="btn-row-tight">
+            <span class="type-tag">.${escapeHtml((f.ext || 'file').toUpperCase())}</span>
+            <span class="tab-badge-pill">${escapeHtml(f.source || 'page')}</span>
+          </div>
+        </div>
+        <div class="item-sub">${sizeStr ? `${escapeHtml(sizeStr)} · ` : ''}${escapeHtml(f.url)}</div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
+        </div>
+      `;
+      card.querySelector('.pf-item-chk').addEventListener('change', (ev) => {
+        if (ev.target.checked) selectedPageFileUrls.add(f.url);
+        else selectedPageFileUrls.delete(f.url);
+        renderPageFilesList();
+      });
+      card.querySelector('.pf-one-dl-btn').addEventListener('click', async () => {
+        if (!api.startDownload) return;
+        await api.startDownload(f);
+        openHub('downloads');
+      });
+      els.pfList.appendChild(card);
+    }
+  }
+
+  async function refreshPageFiles(triggerScan = false) {
+    const fn = triggerScan ? api.scanPageFiles : api.listPageFiles;
+    if (!fn) return;
+    const rows = await fn();
+    cachedPageFiles = Array.isArray(rows) ? rows : [];
+    updatePageFilesBadges(cachedPageFiles.length);
+    renderPageFilesList();
   }
 
   async function refreshShields() {
@@ -1091,6 +1260,7 @@ for (const row of autodom.data) {
         'hidden',
         !(state.activeTab.siteCredentialsCount > 0 || state.pendingSaveCredential)
       );
+      updatePageFilesBadges(state.activeTab.pageFilesCount || 0);
       renderInspection(state.activeTab.lastInspection, state.activeTab.xrayVisible);
     }
 
@@ -1113,6 +1283,7 @@ for (const row of autodom.data) {
       if (activeHubTab === 'shields') refreshShields();
       else if (activeHubTab === 'bookmarks') refreshBookmarks();
       else if (activeHubTab === 'history') refreshHistory();
+      else if (activeHubTab === 'page-files') refreshPageFiles(false);
     }
   }
 
@@ -1781,6 +1952,7 @@ for (const row of autodom.data) {
   if (els.btnMenuBookmarks) els.btnMenuBookmarks.addEventListener('click', () => openHub('bookmarks'));
   if (els.btnMenuHistory) els.btnMenuHistory.addEventListener('click', () => openHub('history'));
   if (els.btnMenuDownloads) els.btnMenuDownloads.addEventListener('click', () => openHub('downloads'));
+  if (els.btnMenuPageFiles) els.btnMenuPageFiles.addEventListener('click', () => openHub('page-files'));
   if (els.btnMenuShields) els.btnMenuShields.addEventListener('click', () => openHub('shields'));
 
   if (els.btnHubNewTab) {
@@ -1844,11 +2016,49 @@ for (const row of autodom.data) {
       showToast('History cleared');
     });
   }
+  if (els.btnDlPageFiles) {
+    els.btnDlPageFiles.addEventListener('click', () => openHub('page-files'));
+  }
   if (els.btnDlClear) {
     els.btnDlClear.addEventListener('click', async () => {
       if (!api.clearDownloads) return;
       await api.clearDownloads();
       await refreshDownloads();
+    });
+  }
+
+  if (els.btnPfScan) {
+    els.btnPfScan.addEventListener('click', () => refreshPageFiles(true));
+  }
+  for (const btn of els.pfFilterBtns) {
+    btn.addEventListener('click', () => {
+      activePfFilter = btn.dataset.pfFilter || 'all';
+      for (const b of els.pfFilterBtns) b.classList.toggle('active', b === btn);
+      renderPageFilesList();
+    });
+  }
+  if (els.chkPfSelectAll) {
+    els.chkPfSelectAll.addEventListener('change', (e) => {
+      const filtered = filterPageFileItems(cachedPageFiles);
+      if (e.target.checked) {
+        filtered.forEach((f) => selectedPageFileUrls.add(f.url));
+      } else {
+        filtered.forEach((f) => selectedPageFileUrls.delete(f.url));
+      }
+      renderPageFilesList();
+    });
+  }
+  if (els.btnPfDownloadSelected) {
+    els.btnPfDownloadSelected.addEventListener('click', async () => {
+      if (!api.startBatchDownload) return;
+      const filtered = filterPageFileItems(cachedPageFiles);
+      const checked = filtered.filter((f) => selectedPageFileUrls.has(f.url));
+      const targets = checked.length > 0 ? checked : filtered;
+      if (!targets.length) return;
+      await api.startBatchDownload(targets);
+      selectedPageFileUrls.clear();
+      if (els.chkPfSelectAll) els.chkPfSelectAll.checked = false;
+      openHub('downloads');
     });
   }
 

@@ -38,10 +38,19 @@ contextBridge.exposeInMainWorld('autodomShell', {
   clearHistory: (range) => ipcRenderer.invoke('browser:history-clear', range),
 
   listDownloads: () => ipcRenderer.invoke('browser:downloads-list'),
+  startDownload: (item) => ipcRenderer.invoke('browser:downloads-start', item),
+  startBatchDownload: (items) => ipcRenderer.invoke('browser:downloads-batch', items),
+  pauseDownload: (id) => ipcRenderer.invoke('browser:downloads-pause', id),
+  resumeDownload: (id) => ipcRenderer.invoke('browser:downloads-resume', id),
+  retryDownload: (id) => ipcRenderer.invoke('browser:downloads-retry', id),
   openDownload: (id) => ipcRenderer.invoke('browser:downloads-open', id),
+  shareDownload: (id) => ipcRenderer.invoke('browser:downloads-share', id),
   showDownloadInFolder: (id) => ipcRenderer.invoke('browser:downloads-folder', id),
   deleteDownload: (id) => ipcRenderer.invoke('browser:downloads-delete', id),
   clearDownloads: () => ipcRenderer.invoke('browser:downloads-clear'),
+
+  listPageFiles: () => ipcRenderer.invoke('browser:page-files-list'),
+  scanPageFiles: () => ipcRenderer.invoke('browser:page-files-scan'),
 
   getShields: (url) => ipcRenderer.invoke('browser:shields-get', url),
   setShields: (url, patch) => ipcRenderer.invoke('browser:shields-set', url, patch),

@@ -800,9 +800,29 @@ class AndroidBrowserDataStore(context: Context) {
     }
 
     @Synchronized
+    fun normalizeInterruptedDownloadsOnBoot(): Boolean {
+        var changed = false
+        for (dl in downloads) {
+            val state = dl.optString("state")
+            if (state == "in_progress" || state == "queued") {
+                dl.put("state", "paused")
+                dl.put("speedBps", 0L)
+                dl.put("updatedAt", System.currentTimeMillis())
+                changed = true
+            }
+        }
+        if (changed) save()
+        return changed
+    }
+
+    @Synchronized
     fun addDownload(item: JSONObject): JSONObject {
         val rec = JSONObject(item.toString()).apply {
             if (optString("id").isEmpty()) put("id", UUID.randomUUID().toString())
+            if (!has("partsCount")) put("partsCount", 1)
+            if (!has("parts")) put("parts", JSONArray())
+            if (!has("speedBps")) put("speedBps", 0L)
+            if (!has("error")) put("error", "")
             put("startedAt", System.currentTimeMillis())
             put("updatedAt", System.currentTimeMillis())
         }
@@ -810,6 +830,25 @@ class AndroidBrowserDataStore(context: Context) {
         while (downloads.size > 100) downloads.removeAt(downloads.lastIndex)
         save()
         return JSONObject(rec.toString())
+    }
+
+    @Synchronized
+    fun getDownload(id: String): JSONObject? {
+        val target = downloads.firstOrNull { it.optString("id") == id } ?: return null
+        return JSONObject(target.toString())
+    }
+
+    @Synchronized
+    fun updateDownload(id: String, patch: JSONObject): JSONObject? {
+        val target = downloads.firstOrNull { it.optString("id") == id } ?: return null
+        val keys = patch.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            target.put(k, patch.get(k))
+        }
+        target.put("updatedAt", System.currentTimeMillis())
+        save()
+        return JSONObject(target.toString())
     }
 
     @Synchronized
@@ -862,14 +901,80 @@ class AndroidBrowserDataStore(context: Context) {
         private val AD_HOSTS = setOf(
             "doubleclick.net", "googlesyndication.com", "googleadservices.com",
             "google-analytics.com", "googletagmanager.com", "googletagservices.com",
-            "adservice.google.com", "connect.facebook.net", "ads.twitter.com",
-            "analytics.twitter.com", "bat.bing.com", "hotjar.com", "mixpanel.com",
-            "segment.io", "segment.com", "amplitude.com", "criteo.com", "taboola.com",
-            "outbrain.com", "scorecardresearch.com", "quantserve.com", "adnxs.com",
-            "pubmatic.com", "rubiconproject.com", "openx.net", "amazon-adsystem.com", "clarity.ms"
+            "adservice.google.com", "pagead2.googlesyndication.com", "connect.facebook.net",
+            "ads.twitter.com", "analytics.twitter.com", "ads-api.twitter.com",
+            "ads.linkedin.com", "px.ads.linkedin.com", "snap.licdn.com", "analytics.tiktok.com",
+            "bat.bing.com", "hotjar.com", "mixpanel.com", "segment.io", "segment.com",
+            "amplitude.com", "criteo.com", "taboola.com", "outbrain.com",
+            "scorecardresearch.com", "quantserve.com", "adnxs.com", "pubmatic.com",
+            "rubiconproject.com", "openx.net", "amazon-adsystem.com", "clarity.ms",
+            "adroll.com", "adsrvr.org", "demdex.net", "omtrdc.net", "nr-data.net",
+            "ads.yahoo.com", "advertising.com", "mediavine.com", "adthrive.com",
+            "yieldmo.com", "sharethrough.com", "triplelift.com", "casalemedia.com",
+            "indexexchange.com", "smartadserver.com", "teads.tv", "moatads.com",
+            "doubleverify.com", "integralads.com", "chartbeat.com", "crazyegg.com",
+            "fullstory.com", "logrocket.com"
         )
+        private val DISALLOWED_DOWNLOAD_HOSTS = setOf(
+            "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"
+        )
+        private val DOWNLOADABLE_EXTS = setOf("pdf", "xlsx", "xls", "csv", "docx", "doc", "zip", "png", "jpg", "jpeg", "mp4")
         private val TRACKER_PATH = Regex("/(gtag/js|analytics\\.js|fbevents\\.js|pagead/|adserver|ads/|telemetry|tracking|beacon)", RegexOption.IGNORE_CASE)
         private val TRACKER_SUB = Regex("^(ads?|adservice|analytics|metrics|pixel|tracker|telemetry)\\.", RegexOption.IGNORE_CASE)
+
+        private fun hostMatchesSet(hostname: String, set: Set<String>): Boolean {
+            if (hostname.isEmpty()) return false
+            if (set.contains(hostname)) return true
+            val parts = hostname.split('.').filter { it.isNotEmpty() }
+            for (i in 1 until parts.size) {
+                if (set.contains(parts.subList(i, parts.size).joinToString("."))) return true
+            }
+            return false
+        }
+
+        fun isStoreCompliantDownloadUrl(rawUrl: String?): Boolean {
+            val uStr = rawUrl?.trim() ?: return false
+            val low = uStr.lowercase()
+            if (low.startsWith("magnet:") || low.startsWith("bittorrent:")) return false
+            return try {
+                val u = URI(uStr)
+                val scheme = (u.scheme ?: "").lowercase()
+                if (scheme != "http" && scheme != "https") return false
+                val host = (u.host ?: "").lowercase()
+                if (hostMatchesSet(host, DISALLOWED_DOWNLOAD_HOSTS)) return false
+                if ((u.path ?: "").lowercase().endsWith(".torrent")) return false
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        fun detectDownloadableFromUrl(rawUrl: String?): JSONObject? {
+            if (!isStoreCompliantDownloadUrl(rawUrl)) return null
+            return try {
+                val u = URI(rawUrl!!)
+                val path = u.path ?: ""
+                val seg = path.substringAfterLast('/', "")
+                val ext = seg.substringAfterLast('.', "").lowercase()
+                if (!DOWNLOADABLE_EXTS.contains(ext)) return null
+                val kind = when (ext) {
+                    "png", "jpg", "jpeg" -> "image"
+                    "mp4" -> "video"
+                    "xlsx", "xls", "csv" -> "spreadsheet"
+                    "zip" -> "archive"
+                    else -> "document"
+                }
+                JSONObject()
+                    .put("url", rawUrl)
+                    .put("filename", seg.ifBlank { "portal-file.$ext" })
+                    .put("ext", ext)
+                    .put("kind", kind)
+                    .put("source", "network")
+                    .put("label", seg.ifBlank { "portal-file.$ext" })
+            } catch (_: Exception) {
+                null
+            }
+        }
 
         fun shouldBlockRequest(requestUrl: String?, firstPartyUrl: String?, shields: JSONObject?): Boolean {
             if (requestUrl.isNullOrBlank() || shields == null) return false
@@ -877,8 +982,8 @@ class AndroidBrowserDataStore(context: Context) {
             return try {
                 val u = URI(requestUrl)
                 val host = (u.host ?: "").lowercase()
-                if (host.isEmpty() || host == "127.0.0.1" || host == "localhost") return false
-                if (AD_HOSTS.any { host == it || host.endsWith(".$it") }) return true
+                if (host.isEmpty() || host == "127.0.0.1" || host == "localhost" || host == "::1") return false
+                if (hostMatchesSet(host, AD_HOSTS)) return true
                 val topHost = try { URI(firstPartyUrl ?: "").host?.lowercase() ?: "" } catch (_: Exception) { "" }
                 val thirdParty = topHost.isNotEmpty() && host != topHost && !host.endsWith(".$topHost") && !topHost.endsWith(".$host")
                 thirdParty && (TRACKER_SUB.containsMatchIn(host) || TRACKER_PATH.containsMatchIn(u.path ?: ""))

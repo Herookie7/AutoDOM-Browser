@@ -14,6 +14,7 @@ delete env.ELECTRON_RUN_AS_NODE;
 env.AUTODOM_E2E = '1';
 env.AUTODOM_HEADLESS = '1';
 env.AUTODOM_DATA_DIR = tmpDataDir;
+env.AUTODOM_DOWNLOADS_DIR = path.join(tmpDataDir, 'downloads');
 
 const args = [projectRoot, '--no-sandbox', '--disable-gpu'];
 const child = spawn(electronBin, args, {

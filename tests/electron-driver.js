@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const fs = require('fs');
 
 async function waitFor(predicate, timeoutMs = 10000, stepMs = 80, label = 'condition') {
   const start = Date.now();
@@ -716,6 +717,107 @@ async function runElectronSelfTest(ctx) {
     document.getElementById('btn-desktop-mode').classList.contains('is-active')
   `);
   assert.equal(desktopActiveClass, true);
+
+  // 11. Cookie-Aware Multi-Part Downloads, Page Files Drawer & Ad-Clean Snapshot
+  console.log('[E2E] 11. Testing Cookie-Aware Multi-Part Downloads, Page Files Drawer & Ad-Clean Snapshot...');
+  const filesTab = createTab(`${demoServer.baseUrl}/portal/files`, true);
+  await waitFor(() => !filesTab.isLoading && filesTab.url.includes('/portal/files'), 10000, 80, 'files portal load');
+
+  // Verify ad container stripped cleanly from DOM inspection
+  const filesInspection = await inspectTab(filesTab.id, { showXRay: false });
+  const inspText = JSON.stringify(filesInspection.compactBlueprint);
+  assert.ok(!inspText.includes('doubleclick.net'), 'Ad link must be stripped from clean DOM blueprint');
+
+  // Verify Browser Menu Page Files badge & Page Files drawer list all 8 target formats
+  const pfBadgeCount = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const t = document.getElementById('menu-page-files-badge')?.textContent || '0';
+          const n = parseInt(t, 10) || 0;
+          return n >= 8 ? n : null;
+        })()
+      `),
+    6000,
+    80,
+    'Page Files menu badge >= 8'
+  );
+  assert.ok(pfBadgeCount >= 8);
+
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-browser-menu').click();
+    document.getElementById('btn-menu-page-files').click();
+  `);
+  const pfCount = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const cards = document.querySelectorAll('#pf-list .item-card');
+          return cards.length >= 8 ? cards.length : null;
+        })()
+      `),
+    5000,
+    60,
+    'Page Files list rendered >= 8 files'
+  );
+  assert.ok(pfCount >= 8);
+
+  // Trigger single cookie-aware multi-part download (report.pdf = 160KB with Accept-Ranges: bytes -> 8x parts)
+  await mainWindow.webContents.executeJavaScript(`
+    document.querySelector('#pf-list .pf-one-dl-btn').click();
+  `);
+  const completedDl = await waitFor(
+    () => {
+      const list = browserDataStore.listDownloads();
+      return list.find((d) => d.state === 'completed' && d.filename.includes('.pdf'));
+    },
+    10000,
+    80,
+    'authenticated PDF multi-part download completed'
+  );
+  assert.equal(completedDl.acceptRanges, true);
+  assert.equal(completedDl.partsCount, 8);
+  assert.equal(completedDl.totalBytes, 160 * 1024);
+  assert.equal(fs.existsSync(completedDl.savePath), true);
+
+  // Verify Downloads sheet shows progress bar, 8x parts badge, Open & Share controls
+  const dlCardUi = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const card = document.querySelector('#dl-list .item-card');
+          if (!card) return null;
+          const bar = card.querySelector('.dl-progress-fill');
+          const openBtn = card.querySelector('.open-dl-btn');
+          const shareBtn = card.querySelector('.share-dl-btn');
+          const parts = card.querySelector('.dl-parts-pill')?.textContent || '';
+          if (!bar || !openBtn || !shareBtn || !parts.includes('8x')) return null;
+          return { width: bar.style.width, parts };
+        })()
+      `),
+    5000,
+    60,
+    'Downloads sheet card UI'
+  );
+  assert.equal(dlCardUi.width, '100%');
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+
+  // Also test WebView <a download> click interception via sess.on('will-download')
+  await filesTab.view.webContents.executeJavaScript(`
+    document.querySelector('a[href="/files/grades.xlsx"]').click();
+  `);
+  const webviewInterceptedDl = await waitFor(
+    () => {
+      const list = browserDataStore.listDownloads();
+      return list.find((d) => d.state === 'completed' && d.filename.includes('.xlsx'));
+    },
+    10000,
+    80,
+    'WebView will-download intercepted grades.xlsx completed'
+  );
+  assert.equal(webviewInterceptedDl.acceptRanges, true);
+  assert.equal(webviewInterceptedDl.partsCount, 8);
+  assert.equal(fs.existsSync(webviewInterceptedDl.savePath), true);
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 

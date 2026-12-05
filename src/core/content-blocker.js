@@ -20,6 +20,10 @@
     'ads.twitter.com',
     'analytics.twitter.com',
     'ads-api.twitter.com',
+    'ads.linkedin.com',
+    'px.ads.linkedin.com',
+    'snap.licdn.com',
+    'analytics.tiktok.com',
     'bat.bing.com',
     'hotjar.com',
     'mixpanel.com',
@@ -42,6 +46,24 @@
     'demdex.net',
     'omtrdc.net',
     'nr-data.net',
+    'ads.yahoo.com',
+    'advertising.com',
+    'mediavine.com',
+    'adthrive.com',
+    'yieldmo.com',
+    'sharethrough.com',
+    'triplelift.com',
+    'casalemedia.com',
+    'indexexchange.com',
+    'smartadserver.com',
+    'teads.tv',
+    'moatads.com',
+    'doubleverify.com',
+    'integralads.com',
+    'chartbeat.com',
+    'crazyegg.com',
+    'fullstory.com',
+    'logrocket.com',
   ]);
 
   const TRACKER_PATH_REGEX = /\/(gtag\/js|analytics\.js|fbevents\.js|pagead\/|adserver|ads\/|telemetry|tracking|beacon)(\b|\/|\?|$)/i;
@@ -73,12 +95,14 @@
     return getBaseSite(req.hostname) !== getBaseSite(top.hostname);
   }
 
+  // Fast O(label-depth) suffix lookup against AD_TRACKER_HOSTS
   function hostMatchesSet(hostname, set) {
     const h = String(hostname || '').toLowerCase();
     if (!h) return false;
     if (set.has(h)) return true;
-    for (const domain of set) {
-      if (h.endsWith('.' + domain)) return true;
+    const parts = h.split('.').filter(Boolean);
+    for (let i = 1; i < parts.length; i++) {
+      if (set.has(parts.slice(i).join('.'))) return true;
     }
     return false;
   }
@@ -112,9 +136,36 @@
     return { blocked: false, reason: 'allowed', thirdParty };
   }
 
+  function isAdOrTrackerElement(el) {
+    if (!el || !el.closest) return false;
+    if (
+      el.closest(
+        'ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [data-ad-slot], [data-ad-client], [data-ad-unit], iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"]'
+      )
+    ) {
+      return true;
+    }
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'iframe' || tag === 'img' || tag === 'script') {
+      const src = el.getAttribute('src') || '';
+      const u = parseUrlSafe(src);
+      if (u && (hostMatchesSet(u.hostname, AD_TRACKER_HOSTS) || TRACKER_SUBDOMAIN_REGEX.test(u.hostname))) {
+        return true;
+      }
+      if (tag === 'img') {
+        const w = Number(el.getAttribute('width') || 0);
+        const h = Number(el.getAttribute('height') || 0);
+        if (w === 1 && h === 1) return true;
+      }
+    }
+    return false;
+  }
+
   return {
     AD_TRACKER_HOSTS,
+    hostMatchesSet,
     isThirdPartyRequest,
     shouldBlockRequest,
+    isAdOrTrackerElement,
   };
 });

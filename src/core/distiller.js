@@ -264,9 +264,29 @@
     return `${tdSel} ${tag}`;
   }
 
-  function extractTables(doc) {
+  function isAdOrTrackerNoise(el) {
+    if (!el || !el.closest) return false;
+    if (
+      typeof globalThis !== 'undefined' &&
+      globalThis.__AutoDomContentBlocker &&
+      typeof globalThis.__AutoDomContentBlocker.isAdOrTrackerElement === 'function'
+    ) {
+      if (globalThis.__AutoDomContentBlocker.isAdOrTrackerElement(el)) return true;
+    }
+    if (
+      el.closest(
+        'ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [data-ad-slot], [data-ad-client], iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"]'
+      )
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  function extractTables(doc, stripAdsTrackers = true) {
     const tables = Array.from(doc.querySelectorAll('table')).filter((t) => {
       if (!isElementVisible(t, doc)) return false;
+      if (stripAdsTrackers && isAdOrTrackerNoise(t)) return false;
       // Skip pure layout wrappers that enclose another table
       if (t.querySelector('table')) return false;
       const rows = t.querySelectorAll('tr').length;
@@ -498,8 +518,9 @@
   function distillDocument(doc, options = {}) {
     const targetDoc = doc || (typeof document !== 'undefined' ? document : null);
     if (!targetDoc) throw new Error('No document available to distill');
+    const stripAdsTrackers = options.stripAdsTrackers !== false;
 
-    const { summaries: tables, tableMetaByElement } = extractTables(targetDoc);
+    const { summaries: tables, tableMetaByElement } = extractTables(targetDoc, stripAdsTrackers);
 
     const hiddenInputCount = targetDoc.querySelectorAll('input[type="hidden"]').length;
     const rawCandidates = Array.from(
@@ -515,6 +536,7 @@
     for (const el of rawCandidates) {
       if (seen.has(el)) continue;
       seen.add(el);
+      if (stripAdsTrackers && isAdOrTrackerNoise(el)) continue;
       if (!isElementVisible(el, targetDoc)) continue;
 
       const tag = el.tagName.toLowerCase();

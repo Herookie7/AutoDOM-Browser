@@ -26,6 +26,8 @@ const { RecipeStore } = require('../core/recipe-store');
 const { VaultStore } = require('../core/vault-store');
 const { BrowserDataStore } = require('../core/browser-data-store');
 const { shouldBlockRequest, isThirdPartyRequest } = require('../core/content-blocker');
+const { classifyDownloadableResource } = require('../core/download-utils');
+const { DownloadEngine } = require('./download-engine');
 const { startDemoServer } = require('./demo-server');
 
 const DISTILLER_SOURCE = fs.readFileSync(path.join(__dirname, '../core/distiller.js'), 'utf8');
@@ -33,6 +35,8 @@ const RUNTIME_SOURCE = fs.readFileSync(path.join(__dirname, '../core/runtime-bri
 const OVERLAY_SOURCE = fs.readFileSync(path.join(__dirname, '../core/overlay.js'), 'utf8');
 const AUTOFILL_SOURCE = fs.readFileSync(path.join(__dirname, '../core/autofill.js'), 'utf8');
 const VIEWPORT_FIT_SOURCE = fs.readFileSync(path.join(__dirname, '../core/viewport-fit.js'), 'utf8');
+const DOWNLOAD_UTILS_SOURCE = fs.readFileSync(path.join(__dirname, '../core/download-utils.js'), 'utf8');
+const CONTENT_BLOCKER_SOURCE = fs.readFileSync(path.join(__dirname, '../core/content-blocker.js'), 'utf8');
 
 const MOBILE_UA =
   'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
@@ -51,6 +55,7 @@ let jobStore = null;
 let recipeStore = null;
 let vaultStore = null;
 let browserDataStore = null;
+let downloadEngine = null;
 
 const tabs = new Map();
 let tabOrder = [];
@@ -135,6 +140,7 @@ function getShellState() {
           blockedPopupsCount: activeTab.blockedPopupsCount || 0,
           shieldsEnabled: activeShields.shieldsEnabled !== false,
           isBookmarked,
+          pageFilesCount: getTabPageFiles(activeTab).length,
         }
       : null,
     activeJob: currentJob || fallbackJob,
@@ -213,6 +219,89 @@ async function syncChromePillForTab(tab) {
   }
 }
 
+function getHeaderCI(headers, name) {
+  if (!headers) return '';
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target) {
+      return Array.isArray(v) ? v[0] || '' : String(v || '');
+    }
+  }
+  return '';
+}
+
+function getTabPageFiles(tab) {
+  if (!tab) return [];
+  const merged = new Map();
+  if (Array.isArray(tab.domPageFiles)) {
+    for (const f of tab.domPageFiles) {
+      if (f && f.url) merged.set(f.url, { ...f });
+    }
+  }
+  if (tab.networkPageFiles instanceof Map) {
+    for (const [u, f] of tab.networkPageFiles.entries()) {
+      const prev = merged.get(u);
+      merged.set(u, prev ? { ...prev, ...f, label: prev.label || f.label } : { ...f });
+    }
+  }
+  return Array.from(merged.values());
+}
+
+async function scanTabPageFiles(tabId) {
+  const tab = tabs.get(tabId);
+  if (!tab || tab.view.webContents.isDestroyed()) return [];
+  try {
+    const frames = tab.view.webContents.mainFrame.framesInSubtree;
+    const combined = [];
+    for (const frame of frames) {
+      try {
+        const list = await frame.executeJavaScript(`
+          (() => {
+            if (!globalThis.__AutoDomDownloadUtils) { ${DOWNLOAD_UTILS_SOURCE} }
+            return globalThis.__AutoDomDownloadUtils.extractPageFilesFromDocument(document, location.href);
+          })();
+        `);
+        if (Array.isArray(list)) combined.push(...list);
+      } catch {
+        // ignore restricted frame
+      }
+    }
+    const dedup = new Map();
+    for (const item of combined) {
+      if (item && item.url && !dedup.has(item.url)) dedup.set(item.url, item);
+    }
+    tab.domPageFiles = Array.from(dedup.values());
+  } catch {
+    // ignore mid-navigation
+  }
+  return getTabPageFiles(tab);
+}
+
+async function syncShieldsCosmetic(tab) {
+  if (!tab || tab.view.webContents.isDestroyed()) return;
+  const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
+  const enableBlock = Boolean(!shields || (shields.shieldsEnabled && shields.blockAdsTrackers));
+  try {
+    await tab.view.webContents.executeJavaScript(`
+      (() => {
+        let styleEl = document.getElementById('__autodom-shields-cosmetic');
+        if (${enableBlock}) {
+          if (!styleEl) {
+            styleEl = document.createElement('style');
+            styleEl.id = '__autodom-shields-cosmetic';
+            styleEl.textContent = 'ins.adsbygoogle, [id^="google_ads_"], [id^="div-gpt-ad"], [data-ad-slot], [data-ad-client], iframe[src*="doubleclick.net"], iframe[src*="googlesyndication.com"] { display: none !important; }';
+            (document.head || document.documentElement).appendChild(styleEl);
+          }
+        } else if (styleEl) {
+          styleEl.remove();
+        }
+      })();
+    `);
+  } catch {
+    // ignore mid-navigation
+  }
+}
+
 function findTabByWebContentsId(webContentsId) {
   for (const tab of tabs.values()) {
     if (!tab.view.webContents.isDestroyed() && tab.view.webContents.id === webContentsId) {
@@ -263,6 +352,37 @@ function configureSession(partitionName) {
     const tab = details.webContentsId ? findTabByWebContentsId(details.webContentsId) : null;
     const firstParty = tab ? tab.url : details.referrer || '';
     const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(firstParty) : null;
+
+    if (tab && details.statusCode >= 200 && details.statusCode < 400) {
+      const mimeType = getHeaderCI(details.responseHeaders, 'content-type').split(';')[0].trim();
+      const contentDisposition = getHeaderCI(details.responseHeaders, 'content-disposition');
+      const contentLength = Number(getHeaderCI(details.responseHeaders, 'content-length')) || 0;
+      const acceptRanges = /bytes/i.test(getHeaderCI(details.responseHeaders, 'accept-ranges'));
+      const meta = classifyDownloadableResource({
+        url: details.url,
+        mimeType,
+        contentDisposition,
+      });
+      if (meta.downloadable && tab.networkPageFiles instanceof Map) {
+        const had = tab.networkPageFiles.has(details.url);
+        tab.networkPageFiles.set(details.url, {
+          url: details.url,
+          filename: meta.filename,
+          ext: meta.ext,
+          kind: meta.kind,
+          mimeType: meta.mimeType || mimeType,
+          sizeBytes: contentLength,
+          acceptRanges,
+          source: 'network',
+          label: meta.filename,
+          referer: firstParty,
+        });
+        if (!had && tab.id === activeTabId) {
+          emitStateUpdate();
+        }
+      }
+    }
+
     if (shields && shields.shieldsEnabled && shields.isolateThirdParty && isThirdPartyRequest(details.url, firstParty)) {
       const headers = { ...details.responseHeaders };
       delete headers['set-cookie'];
@@ -273,49 +393,71 @@ function configureSession(partitionName) {
     callback({ responseHeaders: details.responseHeaders });
   });
 
-  sess.on('will-download', (_event, item) => {
+  sess.on('will-download', (event, item, webContents) => {
     if (!browserDataStore) return;
+    const url = item.getURL() || '';
     const filename = item.getFilename() || 'download';
-    const downloadsDir = app.getPath('downloads');
-    const targetPath = path.join(downloadsDir, filename);
-    try {
-      item.setSavePath(targetPath);
-    } catch {
-      // fallback to Electron default
+
+    // Let blob:/data: client exports (such as .autodom.json) proceed via Chromium's native writer
+    if (!url || /^(blob|data):/i.test(url) || !downloadEngine) {
+      const downloadsDir = app.getPath('downloads');
+      const targetPath = path.join(downloadsDir, filename);
+      try {
+        item.setSavePath(targetPath);
+      } catch {
+        // fallback to Electron default
+      }
+      const rec = browserDataStore.addDownload({
+        filename,
+        url,
+        mimeType: item.getMimeType(),
+        totalBytes: item.getTotalBytes(),
+        receivedBytes: item.getReceivedBytes(),
+        savePath: targetPath,
+        state: 'in_progress',
+      });
+      sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
+      item.on('updated', (_ev, state) => {
+        browserDataStore.updateDownload(rec.id, {
+          receivedBytes: item.getReceivedBytes(),
+          totalBytes: item.getTotalBytes(),
+          state: state === 'interrupted' ? 'interrupted' : 'in_progress',
+        });
+        sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
+      });
+      item.once('done', (_ev, state) => {
+        browserDataStore.updateDownload(rec.id, {
+          receivedBytes: item.getReceivedBytes(),
+          totalBytes: item.getTotalBytes(),
+          savePath: item.getSavePath() || targetPath,
+          state: state === 'completed' ? 'completed' : 'interrupted',
+        });
+        sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
+        if (state === 'completed') {
+          sendToShell('autodom:toast', { message: `Downloaded ${filename}` });
+        }
+      });
+      return;
     }
 
-    const rec = browserDataStore.addDownload({
-      filename,
-      url: item.getURL(),
-      mimeType: item.getMimeType(),
-      totalBytes: item.getTotalBytes(),
-      receivedBytes: item.getReceivedBytes(),
-      savePath: targetPath,
-      state: 'in_progress',
-    });
-    sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
-
-    item.on('updated', (_ev, state) => {
-      browserDataStore.updateDownload(rec.id, {
-        receivedBytes: item.getReceivedBytes(),
-        totalBytes: item.getTotalBytes(),
-        state: state === 'interrupted' ? 'interrupted' : 'in_progress',
-      });
-      sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
-    });
-
-    item.once('done', (_ev, state) => {
-      browserDataStore.updateDownload(rec.id, {
-        receivedBytes: item.getReceivedBytes(),
-        totalBytes: item.getTotalBytes(),
-        savePath: item.getSavePath() || targetPath,
-        state: state === 'completed' ? 'completed' : 'interrupted',
-      });
-      sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
-      if (state === 'completed') {
-        sendToShell('autodom:toast', { message: `Downloaded ${filename}` });
-      }
-    });
+    // Intercept HTTP/HTTPS WebView downloads with Cookie + Referer + UA multi-part engine
+    event.preventDefault();
+    const wcId = webContents && !webContents.isDestroyed() ? webContents.id : null;
+    const tab = (wcId && findTabByWebContentsId(wcId)) || tabs.get(activeTabId) || null;
+    const referer = (tab && tab.url) || '';
+    const ua = tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA;
+    downloadEngine
+      .enqueue({
+        url,
+        filename,
+        mimeType: item.getMimeType() || '',
+        referer,
+        userAgent: ua,
+        isPrivate: Boolean(tab && tab.isPrivate),
+        partition: partitionName,
+        containerId: (tab && tab.containerId) || 'default',
+      })
+      .catch(() => {});
   });
 }
 
@@ -359,7 +501,7 @@ async function ensureInjected(webContents, options = {}) {
     try {
       if (includeDistiller) {
         await frame.executeJavaScript(
-          `if (!globalThis.__AutoDomDistiller) { ${DISTILLER_SOURCE} } true;`
+          `if (!globalThis.__AutoDomContentBlocker) { ${CONTENT_BLOCKER_SOURCE} } if (!globalThis.__AutoDomDistiller) { ${DISTILLER_SOURCE} } true;`
         );
       }
       if (includeRuntime && i === 0) {
@@ -431,6 +573,9 @@ async function inspectTab(tabId, opts = {}) {
   const wc = tab.view.webContents;
   await ensureInjected(wc, { includeDistiller: true, includeRuntime: false, includeOverlay: true });
 
+  const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
+  const stripAdsTrackers = Boolean(!shields || (shields.shieldsEnabled && shields.blockAdsTrackers));
+
   const frames = wc.mainFrame.framesInSubtree;
   const frameResults = [];
   for (let i = 0; i < frames.length; i++) {
@@ -440,7 +585,8 @@ async function inspectTab(tabId, opts = {}) {
         (() => {
           if (!globalThis.__AutoDomDistiller) return null;
           return globalThis.__AutoDomDistiller.distillDocument(document, {
-            url: location.href
+            url: location.href,
+            stripAdsTrackers: ${JSON.stringify(stripAdsTrackers)}
           });
         })();
       `);
@@ -799,6 +945,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
   const tab = {
     id,
     view,
+    partition,
     url: targetUrl,
     title: 'Loading…',
     isLoading: true,
@@ -807,6 +954,8 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     containerId,
     blockedCount: 0,
     blockedPopupsCount: 0,
+    networkPageFiles: new Map(),
+    domPageFiles: [],
     xrayVisible: false,
     lastInspection: null,
     activeJobId: null,
@@ -880,6 +1029,8 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     tab.lastInspection = null;
     tab.blockedCount = 0;
     tab.blockedPopupsCount = 0;
+    tab.networkPageFiles.clear();
+    tab.domPageFiles = [];
     emitStateUpdate();
   });
 
@@ -908,6 +1059,8 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
       browserDataStore.recordVisit({ url: tab.url, title: tab.title, isPrivate: false });
     }
     await applyViewportMode(tab);
+    await syncShieldsCosmetic(tab);
+    await scanTabPageFiles(tab.id);
     await syncChromePillForTab(tab);
     emitStateUpdate();
 
@@ -1254,25 +1407,109 @@ function registerIpcHandlers() {
   ipcMain.handle('browser:history-delete', (_e, id) => browserDataStore.deleteHistoryEntry(id));
   ipcMain.handle('browser:history-clear', (_e, range) => browserDataStore.clearHistory(range || 'all'));
 
-  // Downloads
+  // Downloads & Page Files
   ipcMain.handle('browser:downloads-list', () => browserDataStore.listDownloads());
+  ipcMain.handle('browser:downloads-start', async (_e, item = {}) => {
+    const tab = tabs.get(activeTabId) || null;
+    const url = String(item.url || '').trim();
+    if (!url || !downloadEngine) throw new Error('Valid URL is required');
+    const ua = tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA;
+    return downloadEngine.enqueue({
+      url,
+      filename: item.filename || '',
+      mimeType: item.mimeType || '',
+      referer: item.referer || (tab && tab.url) || '',
+      userAgent: ua,
+      isPrivate: Boolean(tab && tab.isPrivate),
+      partition: (tab && tab.partition) || 'persist:autodom-browser',
+      containerId: (tab && tab.containerId) || 'default',
+    });
+  });
+  ipcMain.handle('browser:downloads-batch', async (_e, items = []) => {
+    const tab = tabs.get(activeTabId) || null;
+    const ua = tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA;
+    const started = [];
+    for (const item of Array.isArray(items) ? items : []) {
+      if (!item || !item.url || !downloadEngine) continue;
+      try {
+        const rec = await downloadEngine.enqueue({
+          url: String(item.url),
+          filename: item.filename || '',
+          mimeType: item.mimeType || '',
+          referer: item.referer || (tab && tab.url) || '',
+          userAgent: ua,
+          isPrivate: Boolean(tab && tab.isPrivate),
+          partition: (tab && tab.partition) || 'persist:autodom-browser',
+          containerId: (tab && tab.containerId) || 'default',
+        });
+        started.push(rec);
+      } catch {
+        // skip disallowed/invalid item
+      }
+    }
+    return started;
+  });
+  ipcMain.handle('browser:downloads-pause', (_e, id) => (downloadEngine ? downloadEngine.pause(id) : null));
+  ipcMain.handle('browser:downloads-resume', (_e, id) => {
+    if (!downloadEngine) return null;
+    const tab = tabs.get(activeTabId) || null;
+    return downloadEngine.resume(id, {
+      partition: (tab && tab.partition) || '',
+      userAgent: tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA,
+    });
+  });
+  ipcMain.handle('browser:downloads-retry', (_e, id) => {
+    if (!downloadEngine) return null;
+    const tab = tabs.get(activeTabId) || null;
+    return downloadEngine.retry(id, {
+      partition: (tab && tab.partition) || '',
+      userAgent: tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA,
+    });
+  });
   ipcMain.handle('browser:downloads-open', async (_e, id) => {
     const dl = browserDataStore.listDownloads().find((d) => d.id === id);
     if (dl && dl.savePath) await shell.openPath(dl.savePath);
     return true;
+  });
+  ipcMain.handle('browser:downloads-share', (_e, id) => {
+    const dl = browserDataStore.listDownloads().find((d) => d.id === id);
+    if (dl && dl.savePath) {
+      clipboard.writeText(dl.savePath);
+      shell.showItemInFolder(dl.savePath);
+      sendToShell('autodom:toast', { message: `Path copied & revealed: ${dl.filename}` });
+      return true;
+    }
+    return false;
   });
   ipcMain.handle('browser:downloads-folder', (_e, id) => {
     const dl = browserDataStore.listDownloads().find((d) => d.id === id);
     if (dl && dl.savePath) shell.showItemInFolder(dl.savePath);
     return true;
   });
-  ipcMain.handle('browser:downloads-delete', (_e, id) => browserDataStore.deleteDownload(id));
+  ipcMain.handle('browser:downloads-delete', (_e, id) => {
+    if (downloadEngine) return downloadEngine.cancel(id);
+    return browserDataStore.deleteDownload(id);
+  });
   ipcMain.handle('browser:downloads-clear', () => browserDataStore.clearDownloads());
+
+  ipcMain.handle('browser:page-files-list', () => {
+    const tab = tabs.get(activeTabId);
+    return tab ? getTabPageFiles(tab) : [];
+  });
+  ipcMain.handle('browser:page-files-scan', async () => {
+    const tab = tabs.get(activeTabId);
+    if (!tab) return [];
+    const list = await scanTabPageFiles(tab.id);
+    emitStateUpdate();
+    return list;
+  });
 
   // Privacy & Shields
   ipcMain.handle('browser:shields-get', (_e, url) => browserDataStore.getShieldsForOrigin(url));
-  ipcMain.handle('browser:shields-set', (_e, url, patch) => {
+  ipcMain.handle('browser:shields-set', async (_e, url, patch) => {
     const next = browserDataStore.setShieldsForOrigin(url, patch);
+    const activeTab = tabs.get(activeTabId);
+    if (activeTab) await syncShieldsCosmetic(activeTab);
     emitStateUpdate();
     return next;
   });
@@ -1687,6 +1924,43 @@ async function createAppWindow() {
   recipeStore = new RecipeStore(path.join(userDataDir, 'autodom-recipes.json'));
   vaultStore = new VaultStore(path.join(userDataDir, 'autodom-vault.json'), createVaultCodec());
   browserDataStore = new BrowserDataStore(path.join(userDataDir, 'autodom-browser-data.json'));
+  const downloadsDir = process.env.AUTODOM_DOWNLOADS_DIR || app.getPath('downloads');
+  downloadEngine = new DownloadEngine({
+    browserDataStore,
+    downloadsDir,
+    getRequestHeaders: async ({ url, referer, isPrivate, partition, containerId }) => {
+      let targetPartition = partition;
+      if (!targetPartition) {
+        if (isPrivate) {
+          const matchingTab = Array.from(tabs.values()).find((t) => t.isPrivate);
+          targetPartition = matchingTab ? matchingTab.partition : '';
+        } else {
+          targetPartition =
+            containerId && containerId !== 'default'
+              ? `persist:autodom-container-${containerId}`
+              : 'persist:autodom-browser';
+        }
+      }
+      let cookieHeader = '';
+      if (targetPartition) {
+        try {
+          const sess = session.fromPartition(targetPartition);
+          const cookies = await sess.cookies.get({ url });
+          if (cookies && cookies.length) {
+            cookieHeader = cookies.map((c) => `${c.name}=${c.value}`).join('; ');
+          }
+        } catch {
+          // ignore cookie read issue
+        }
+      }
+      const out = { 'User-Agent': DESKTOP_UA };
+      if (cookieHeader) out.Cookie = cookieHeader;
+      if (referer) out.Referer = referer;
+      return out;
+    },
+    onUpdated: (list) => sendToShell('browser:downloads-updated', list),
+    onToast: (t) => sendToShell('autodom:toast', t),
+  });
   demoServer = await startDemoServer({
     getHomeData: () => ({
       pinned: browserDataStore ? browserDataStore.listPinned() : [],
@@ -1749,6 +2023,7 @@ app.whenReady().then(async () => {
       recipeStore,
       vaultStore,
       browserDataStore,
+      downloadEngine,
       inspectTab,
       runDryRun,
       executeTabJob,

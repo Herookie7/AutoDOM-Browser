@@ -68,8 +68,9 @@
         <span id="tabs-count-num">1</span>
       </button>
 
-      <button id="btn-browser-menu" class="icon-btn" type="button" title="Browser Menu (Bookmarks, History, Find, Downloads, Viewport)" aria-label="Browser Menu">
+      <button id="btn-browser-menu" class="icon-btn icon-btn-badge" type="button" title="Browser Menu (Bookmarks, History, Page Files, Downloads, Shields)" aria-label="Browser Menu">
         <svg viewBox="0 0 16 16" width="15" height="15" fill="currentColor"><circle cx="8" cy="3.5" r="1.25"/><circle cx="8" cy="8" r="1.25"/><circle cx="8" cy="12.5" r="1.25"/></svg>
+        <span id="menu-page-files-dot" class="micro-badge hidden">0</span>
       </button>
 
       <div id="toolbar-actions" class="toolbar-actions">
@@ -479,6 +480,7 @@
         <button class="htab" data-hub="bookmarks" type="button">Bookmarks</button>
         <button class="htab" data-hub="history" type="button">History</button>
         <button class="htab" data-hub="downloads" type="button">Downloads</button>
+        <button class="htab" data-hub="page-files" type="button">Page Files <span id="hub-page-files-badge" class="count-pill hidden">0</span></button>
         <button class="htab" data-hub="shields" type="button">Shields</button>
       </nav>
       <button id="btn-hub-close" class="icon-btn hub-close-btn" type="button" aria-label="Close Browser Hub">×</button>
@@ -503,6 +505,10 @@
           <button id="btn-menu-bookmarks" class="menu-tile" type="button">All Bookmarks</button>
           <button id="btn-menu-history" class="menu-tile" type="button">Browsing History</button>
           <button id="btn-menu-downloads" class="menu-tile" type="button">Downloads</button>
+          <button id="btn-menu-page-files" class="menu-tile menu-tile-badge" type="button">
+            <span>Page Files</span>
+            <span id="menu-page-files-badge" class="count-pill hidden">0</span>
+          </button>
           <button id="btn-menu-shields" class="menu-tile" type="button">Privacy Shields</button>
         </div>
       </div>
@@ -569,11 +575,45 @@
 
       <!-- DOWNLOADS VIEW -->
       <div id="hub-view-downloads" class="hub-view">
-        <div class="section-row">
-          <h3 class="group-title">Saved Portal Files &amp; Downloads</h3>
-          <button id="btn-dl-clear" class="btn btn-xs btn-secondary" type="button">Clear List</button>
+        <div class="section-row" style="margin-bottom:8px;">
+          <div>
+            <h3 class="group-title">Downloads Queue</h3>
+            <p class="card-sub" id="dl-queue-summary">Cookie-aware multi-part transfer queue</p>
+          </div>
+          <div class="btn-row-tight">
+            <button id="btn-dl-page-files" class="btn btn-xs btn-secondary" type="button">Page Files</button>
+            <button id="btn-dl-clear" class="btn btn-xs btn-secondary" type="button">Clear List</button>
+          </div>
         </div>
         <div id="dl-list" class="list-stack hub-list"></div>
+      </div>
+
+      <!-- DETECTED PAGE FILES VIEW -->
+      <div id="hub-view-page-files" class="hub-view">
+        <div class="card-block card-compact">
+          <div class="section-row">
+            <div>
+              <h3 class="card-title">Detected Page Files</h3>
+              <p class="card-sub">Documents &amp; media (.pdf, .xlsx, .csv, .docx, .zip, .png, .jpg, .mp4)</p>
+            </div>
+            <button id="btn-pf-scan" class="btn btn-xs btn-secondary" type="button">Rescan</button>
+          </div>
+          <div class="filter-bar" style="margin-top:8px;">
+            <div class="chip-filters">
+              <button class="filter-chip active" data-pf-filter="all" type="button">All</button>
+              <button class="filter-chip" data-pf-filter="docs" type="button">Docs &amp; Data</button>
+              <button class="filter-chip" data-pf-filter="media" type="button">Media</button>
+            </div>
+            <div class="btn-row-tight">
+              <label class="pf-select-all">
+                <input id="chk-pf-select-all" type="checkbox" />
+                <span>Select All</span>
+              </label>
+              <button id="btn-pf-download-selected" class="btn btn-xs btn-primary" type="button">Download Selected</button>
+            </div>
+          </div>
+        </div>
+        <div id="pf-list" class="list-stack hub-list"></div>
       </div>
 
       <!-- PRIVACY & SHIELDS VIEW -->
@@ -619,6 +659,7 @@
 
   <div id="toast-bar" class="toast hidden"></div>
 
+  <script src="../core/download-utils.js"></script>
   <script src="../core/prompt-builder.js"></script>
   <script src="../core/presets.js"></script>
   <script src="platform-bridge.js"></script>
