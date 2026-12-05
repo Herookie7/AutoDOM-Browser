@@ -3,7 +3,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
-const { HOST_ID, renderXRay, renderHud, clearLayer } = require('../src/core/overlay');
+const {
+  HOST_ID,
+  renderXRay,
+  renderHud,
+  renderChromeControlPill,
+  attachScrollChromeWatcher,
+  clearLayer,
+} = require('../src/core/overlay');
 
 test('renderXRay supports Tap-to-Inspect for fields and table rows with floating semantic label + selector pill', () => {
   const dom = new JSDOM(`
@@ -115,4 +122,50 @@ test('renderHud includes mobile safe-area-inset-bottom and 44px touch target rul
   assert.match(styleText, /min-width:\s*44px/);
   assert.match(styleText, /min-height:\s*44px/);
   assert.ok(shadow.querySelector('.hud .btn-stop'));
+});
+
+test('renderChromeControlPill renders <=44px exit pill and attachScrollChromeWatcher detects scroll down/up', () => {
+  const dom = new JSDOM('<html><body style="height:2000px"></body></html>');
+  const doc = dom.window.document;
+  const events = [];
+  globalThis.__autodomHudCallback = (action, payload) => {
+    events.push({ action, payload });
+  };
+
+  try {
+    renderChromeControlPill({ immersive: true }, doc);
+    const shadow = doc.getElementById(HOST_ID).shadowRoot;
+    const exitBtn = shadow.getElementById('immersive-exit-btn');
+    assert.ok(exitBtn);
+    const css = shadow.querySelector('style').textContent;
+    assert.match(css, /\.immersive-pill[\s\S]*width:\s*40px/);
+    exitBtn.click();
+    assert.equal(events.at(-1).action, 'exitImmersive');
+
+    renderChromeControlPill({ autoHidden: true }, doc);
+    assert.ok(shadow.getElementById('chrome-reveal-strip'));
+    shadow.getElementById('chrome-reveal-strip').click();
+    assert.equal(events.at(-1).action, 'revealChrome');
+
+    // Scroll watcher emits hidden:true when scrolled down past threshold and hidden:false on scroll up
+    const cleanup = attachScrollChromeWatcher(doc);
+    let currentY = 0;
+    Object.defineProperty(dom.window, 'scrollY', {
+      get: () => currentY,
+      configurable: true,
+    });
+    currentY = 120;
+    dom.window.dispatchEvent(new dom.window.Event('scroll'));
+    assert.deepEqual(events.at(-1), { action: 'scrollChrome', payload: { hidden: true, scrollY: 120 } });
+
+    currentY = 10;
+    dom.window.dispatchEvent(new dom.window.Event('scroll'));
+    assert.deepEqual(events.at(-1), { action: 'scrollChrome', payload: { hidden: false, scrollY: 10 } });
+
+    cleanup();
+    renderChromeControlPill({ immersive: false, autoHidden: false }, doc);
+    assert.equal(shadow.getElementById('immersive-layer').innerHTML, '');
+  } finally {
+    delete globalThis.__autodomHudCallback;
+  }
 });

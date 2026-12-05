@@ -4,26 +4,108 @@
   const api = window.AutoDomBridge;
 
   const els = {
+    chromeHeader: document.getElementById('chrome-header'),
     tabsList: document.getElementById('tabs-list'),
     btnNewTab: document.getElementById('btn-new-tab'),
+    btnNewPrivateTop: document.getElementById('btn-new-private-top'),
+    btnReopenClosedTop: document.getElementById('btn-reopen-closed-top'),
     btnBack: document.getElementById('btn-back'),
     btnForward: document.getElementById('btn-forward'),
     btnReload: document.getElementById('btn-reload'),
+    iconReload: document.getElementById('icon-reload'),
+    iconStopLoad: document.getElementById('icon-stop-load'),
     btnHome: document.getElementById('btn-home'),
+    btnShields: document.getElementById('btn-shields'),
+    shieldsCountBadge: document.getElementById('shields-count-badge'),
     urlForm: document.getElementById('url-form'),
     urlInput: document.getElementById('url-input'),
     urlOriginBadge: document.getElementById('url-origin-badge'),
+    btnBookmarkStar: document.getElementById('btn-bookmark-star'),
+    btnTabSwitcher: document.getElementById('btn-tab-switcher'),
+    tabsCountNum: document.getElementById('tabs-count-num'),
+    btnBrowserMenu: document.getElementById('btn-browser-menu'),
     loadingBar: document.getElementById('loading-bar'),
     chromeNavControls: document.querySelector('.nav-controls'),
-    chromeToolbarActions: document.querySelector('.toolbar-actions'),
+    chromeToolbarActions: document.getElementById('toolbar-actions'),
+    viewportToggle: document.getElementById('viewport-toggle'),
+    hubMenuViewportSlot: document.getElementById('hub-menu-viewport-slot'),
     mobileThumbBar: document.getElementById('mobile-thumb-bar'),
     btnFitMobile: document.getElementById('btn-fit-mobile'),
     btnDesktopMode: document.getElementById('btn-desktop-mode'),
+    btnFindPage: document.getElementById('btn-find-page'),
+    btnDownloads: document.getElementById('btn-downloads'),
+    btnImmersive: document.getElementById('btn-immersive'),
     btnPasswords: document.getElementById('btn-passwords'),
     passwordsDot: document.getElementById('passwords-dot'),
     btnInspect: document.getElementById('btn-inspect'),
     btnKillSwitch: document.getElementById('btn-kill-switch'),
     btnToggleDrawer: document.getElementById('btn-toggle-drawer'),
+
+    findBar: document.getElementById('find-bar'),
+    findInput: document.getElementById('find-input'),
+    findCount: document.getElementById('find-count'),
+    btnFindPrev: document.getElementById('btn-find-prev'),
+    btnFindNext: document.getElementById('btn-find-next'),
+    btnFindClose: document.getElementById('btn-find-close'),
+
+    browserHub: document.getElementById('browser-hub'),
+    btnHubClose: document.getElementById('btn-hub-close'),
+    htabs: Array.from(document.querySelectorAll('.htab')),
+    hubViews: {
+      menu: document.getElementById('hub-view-menu'),
+      tabs: document.getElementById('hub-view-tabs'),
+      bookmarks: document.getElementById('hub-view-bookmarks'),
+      history: document.getElementById('hub-view-history'),
+      downloads: document.getElementById('hub-view-downloads'),
+      shields: document.getElementById('hub-view-shields'),
+    },
+    btnMenuHome: document.getElementById('btn-menu-home'),
+    btnMenuBookmark: document.getElementById('btn-menu-bookmark'),
+    btnMenuFind: document.getElementById('btn-menu-find'),
+    btnMenuImmersive: document.getElementById('btn-menu-immersive'),
+    btnMenuNewTab: document.getElementById('btn-menu-new-tab'),
+    btnMenuPrivateTab: document.getElementById('btn-menu-private-tab'),
+    btnMenuReopenTab: document.getElementById('btn-menu-reopen-tab'),
+    btnMenuPasswords: document.getElementById('btn-menu-passwords'),
+    btnMenuBookmarks: document.getElementById('btn-menu-bookmarks'),
+    btnMenuHistory: document.getElementById('btn-menu-history'),
+    btnMenuDownloads: document.getElementById('btn-menu-downloads'),
+    btnMenuShields: document.getElementById('btn-menu-shields'),
+
+    btnHubNewTab: document.getElementById('btn-hub-new-tab'),
+    btnHubNewPrivate: document.getElementById('btn-hub-new-private'),
+    btnHubReopenTab: document.getElementById('btn-hub-reopen-tab'),
+    closedTabsCount: document.getElementById('closed-tabs-count'),
+    selTabContainer: document.getElementById('sel-tab-container'),
+    btnHubContainerTab: document.getElementById('btn-hub-container-tab'),
+    hubTabsList: document.getElementById('hub-tabs-list'),
+
+    bmTitle: document.getElementById('bm-title'),
+    bmUrl: document.getElementById('bm-url'),
+    bmFolder: document.getElementById('bm-folder'),
+    btnBmSave: document.getElementById('btn-bm-save'),
+    btnBmPin: document.getElementById('btn-bm-pin'),
+    bmSearch: document.getElementById('bm-search'),
+    bmFolders: document.getElementById('bm-folders'),
+    bmList: document.getElementById('bm-list'),
+
+    histSearch: document.getElementById('hist-search'),
+    selHistClearRange: document.getElementById('sel-hist-clear-range'),
+    btnHistClear: document.getElementById('btn-hist-clear'),
+    histList: document.getElementById('hist-list'),
+
+    btnDlClear: document.getElementById('btn-dl-clear'),
+    dlList: document.getElementById('dl-list'),
+
+    shieldOriginLabel: document.getElementById('shield-origin-label'),
+    shieldBlockedStats: document.getElementById('shield-blocked-stats'),
+    chkShieldEnabled: document.getElementById('chk-shield-enabled'),
+    chkShieldAds: document.getElementById('chk-shield-ads'),
+    chkShieldPopups: document.getElementById('chk-shield-popups'),
+    chkShieldCookies: document.getElementById('chk-shield-cookies'),
+    shieldSessionBadge: document.getElementById('shield-session-badge'),
+    btnShieldOpenPrivate: document.getElementById('btn-shield-open-private'),
+    btnShieldOpenWork: document.getElementById('btn-shield-open-work'),
     drawer: document.getElementById('automation-drawer'),
     resizeHandle: document.getElementById('drawer-resize-handle'),
     sheetDragHandle: document.getElementById('sheet-drag-handle'),
@@ -183,18 +265,34 @@ for (const row of autodom.data) {
 
   function syncResponsiveToolbar() {
     const isMobile = window.innerWidth < 768;
+    const chromeHidden = Boolean(
+      (shellState?.immersiveMode || shellState?.chromeAutoHidden) &&
+      !shellState?.drawerOpen &&
+      els.browserHub.classList.contains('hidden') &&
+      els.findBar.classList.contains('hidden')
+    );
+
+    if (els.chromeHeader) {
+      els.chromeHeader.classList.toggle('chrome-hidden', chromeHidden);
+    }
+
     if (isMobile && els.mobileThumbBar) {
       if (lastViewportIsMobile !== true) {
         els.mobileThumbBar.append(
           els.btnBack,
           els.btnForward,
+          els.btnImmersive,
           els.btnInspect,
           els.btnKillSwitch,
           els.btnToggleDrawer
         );
+        if (els.hubMenuViewportSlot && els.viewportToggle) {
+          els.hubMenuViewportSlot.append(els.viewportToggle);
+        }
       }
-      const hideBar = Boolean(shellState?.drawerOpen);
+      const hideBar = Boolean(shellState?.drawerOpen) || chromeHidden || !els.browserHub.classList.contains('hidden');
       els.mobileThumbBar.classList.toggle('hidden', hideBar);
+      els.mobileThumbBar.classList.toggle('chrome-hidden', chromeHidden);
       if (lastViewportIsMobile !== true) {
         applySheetSnapUi(currentSheetSnap);
       }
@@ -204,7 +302,8 @@ for (const row of autodom.data) {
           els.chromeNavControls.prepend(els.btnBack, els.btnForward);
         }
         if (els.chromeToolbarActions) {
-          els.chromeToolbarActions.append(els.btnInspect, els.btnKillSwitch, els.btnToggleDrawer);
+          if (els.viewportToggle) els.chromeToolbarActions.prepend(els.viewportToggle);
+          els.chromeToolbarActions.append(els.btnImmersive, els.btnInspect, els.btnKillSwitch, els.btnToggleDrawer);
         }
         els.drawer.style.height = '';
       }
@@ -284,7 +383,17 @@ for (const row of autodom.data) {
     }
   }
 
-  function updateOriginBadge(url) {
+  function updateOriginBadge(url, activeTab = null) {
+    if (activeTab && activeTab.isPrivate) {
+      els.urlOriginBadge.textContent = 'PRIVATE';
+      els.urlOriginBadge.className = 'omnibox-badge';
+      return;
+    }
+    if (activeTab && activeTab.containerId && activeTab.containerId !== 'default') {
+      els.urlOriginBadge.textContent = String(activeTab.containerId).toUpperCase().slice(0, 8);
+      els.urlOriginBadge.className = 'omnibox-badge';
+      return;
+    }
     try {
       const u = new URL(url);
       if (u.hostname === '127.0.0.1' || u.hostname === 'localhost') {
@@ -303,14 +412,216 @@ for (const row of autodom.data) {
     }
   }
 
+  let activeHubTab = 'menu';
+  let activeBookmarkFolder = 'All';
+
+  function openHub(tabName = 'menu') {
+    activeHubTab = tabName;
+    for (const hbtn of els.htabs) {
+      hbtn.classList.toggle('active', hbtn.dataset.hub === tabName);
+    }
+    for (const [k, view] of Object.entries(els.hubViews)) {
+      if (view) view.classList.toggle('active', k === tabName);
+    }
+    els.browserHub.classList.remove('hidden');
+    syncResponsiveToolbar();
+
+    if (tabName === 'bookmarks') refreshBookmarks();
+    else if (tabName === 'history') refreshHistory();
+    else if (tabName === 'downloads') refreshDownloads();
+    else if (tabName === 'shields') refreshShields();
+    else if (tabName === 'tabs' && shellState) renderTabs(shellState);
+  }
+
+  function closeHub() {
+    if (els.browserHub.classList.contains('hidden')) return;
+    els.browserHub.classList.add('hidden');
+    syncResponsiveToolbar();
+  }
+
+  async function refreshBookmarks() {
+    if (!api.listBookmarks) return;
+    const [folders, list] = await Promise.all([
+      api.listFolders ? api.listFolders() : Promise.resolve(['General', 'Portals']),
+      api.listBookmarks({
+        folder: activeBookmarkFolder === 'All' ? null : activeBookmarkFolder,
+        query: els.bmSearch?.value || '',
+      }),
+    ]);
+
+    if (els.bmFolders) {
+      const allFolders = ['All', ...(folders || [])];
+      els.bmFolders.innerHTML = allFolders
+        .map(
+          (f) =>
+            `<button class="filter-chip ${f === activeBookmarkFolder ? 'active' : ''}" data-bm-folder="${escapeHtml(f)}" type="button">${escapeHtml(f)}</button>`
+        )
+        .join('');
+      els.bmFolders.querySelectorAll('[data-bm-folder]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          activeBookmarkFolder = btn.dataset.bmFolder || 'All';
+          refreshBookmarks();
+        });
+      });
+    }
+
+    if (shellState?.activeTab && document.activeElement !== els.bmTitle && document.activeElement !== els.bmUrl) {
+      if (!els.bmUrl.value) {
+        els.bmTitle.value = shellState.activeTab.title || '';
+        els.bmUrl.value = shellState.activeTab.url || '';
+      }
+    }
+
+    if (!list || !list.length) {
+      els.bmList.innerHTML = '<div class="empty-state">No bookmarks yet. Save the current page above!</div>';
+      return;
+    }
+
+    els.bmList.innerHTML = '';
+    for (const b of list) {
+      const card = document.createElement('div');
+      card.className = 'item-card';
+      card.innerHTML = `
+        <div class="item-top">
+          <span class="item-title">${escapeHtml(b.title)}</span>
+          <span class="type-tag">${escapeHtml(b.folder || 'General')}</span>
+        </div>
+        <div class="item-sub">${escapeHtml(b.url)}</div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="btn btn-xs btn-primary open-bm-btn" type="button">Open</button>
+          <button class="btn btn-xs btn-secondary pin-bm-btn" type="button">Pin</button>
+          <button class="btn btn-xs btn-secondary del-bm-btn" type="button">Delete</button>
+        </div>
+      `;
+      card.querySelector('.open-bm-btn').addEventListener('click', () => {
+        api.navigate(b.url);
+        closeHub();
+      });
+      card.querySelector('.pin-bm-btn').addEventListener('click', async () => {
+        await api.pinPortal({ title: b.title, url: b.url });
+        showToast('Pinned to Start Page');
+      });
+      card.querySelector('.del-bm-btn').addEventListener('click', async () => {
+        await api.deleteBookmark(b.id);
+        await refreshBookmarks();
+        showToast('Bookmark deleted');
+      });
+      els.bmList.appendChild(card);
+    }
+  }
+
+  async function refreshHistory() {
+    if (!api.searchHistory) return;
+    const rows = await api.searchHistory(els.histSearch?.value || '');
+    if (!rows || !rows.length) {
+      els.histList.innerHTML = '<div class="empty-state">Browsing history is empty (Private tabs are never recorded).</div>';
+      return;
+    }
+    els.histList.innerHTML = '';
+    for (const h of rows) {
+      const card = document.createElement('div');
+      card.className = 'item-card';
+      card.innerHTML = `
+        <div class="item-top">
+          <span class="item-title">${escapeHtml(h.title || h.url)}</span>
+          <span class="item-meta">${new Date(h.visitedAt).toLocaleTimeString()}</span>
+        </div>
+        <div class="item-sub">${escapeHtml(h.url)}</div>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="btn btn-xs btn-primary open-hist-btn" type="button">Open</button>
+          <button class="btn btn-xs btn-secondary del-hist-btn" type="button">Remove</button>
+        </div>
+      `;
+      card.querySelector('.open-hist-btn').addEventListener('click', () => {
+        api.navigate(h.url);
+        closeHub();
+      });
+      card.querySelector('.del-hist-btn').addEventListener('click', async () => {
+        await api.deleteHistoryEntry(h.id);
+        await refreshHistory();
+      });
+      els.histList.appendChild(card);
+    }
+  }
+
+  async function refreshDownloads() {
+    if (!api.listDownloads) return;
+    const rows = await api.listDownloads();
+    if (!rows || !rows.length) {
+      els.dlList.innerHTML = '<div class="empty-state">No downloads yet. Files saved from portals appear here.</div>';
+      return;
+    }
+    els.dlList.innerHTML = '';
+    for (const d of rows) {
+      const kb = d.totalBytes ? `${Math.round((d.receivedBytes || d.totalBytes) / 1024)} KB` : '';
+      const card = document.createElement('div');
+      card.className = 'item-card';
+      card.innerHTML = `
+        <div class="item-top">
+          <span class="item-title">${escapeHtml(d.filename)}</span>
+          <span class="type-tag ${d.state === 'completed' ? 'req' : ''}">${escapeHtml(d.state)}</span>
+        </div>
+        <div class="item-sub">${escapeHtml(d.savePath || d.url)} ${kb ? `· ${kb}` : ''}</div>
+        <div class="btn-row" style="margin-top:8px;">
+          ${api.openDownload ? '<button class="btn btn-xs btn-primary open-dl-btn" type="button">Open</button>' : ''}
+          ${api.showDownloadInFolder ? '<button class="btn btn-xs btn-secondary folder-dl-btn" type="button">Folder</button>' : ''}
+          <button class="btn btn-xs btn-secondary del-dl-btn" type="button">Remove</button>
+        </div>
+      `;
+      const openBtn = card.querySelector('.open-dl-btn');
+      if (openBtn) openBtn.addEventListener('click', () => api.openDownload(d.id));
+      const folderBtn = card.querySelector('.folder-dl-btn');
+      if (folderBtn) folderBtn.addEventListener('click', () => api.showDownloadInFolder(d.id));
+      card.querySelector('.del-dl-btn').addEventListener('click', async () => {
+        await api.deleteDownload(d.id);
+        await refreshDownloads();
+      });
+      els.dlList.appendChild(card);
+    }
+  }
+
+  async function refreshShields() {
+    if (!api.getShields) return;
+    const url = shellState?.activeTab?.url || '';
+    const s = await api.getShields(url);
+    els.shieldOriginLabel.textContent = s.origin || 'Local / Start Page';
+    els.chkShieldEnabled.checked = s.shieldsEnabled !== false;
+    els.chkShieldAds.checked = s.blockAdsTrackers !== false;
+    els.chkShieldPopups.checked = s.blockPopups !== false;
+    els.chkShieldCookies.checked = s.isolateThirdParty !== false;
+    const blocked = shellState?.activeTab?.blockedCount || 0;
+    const popBlocked = shellState?.activeTab?.blockedPopupsCount || 0;
+    els.shieldBlockedStats.textContent = `${blocked} trackers · ${popBlocked} pop-ups`;
+    const activeTab = shellState?.activeTab;
+    if (activeTab?.isPrivate) {
+      els.shieldSessionBadge.textContent = 'Private / Incognito';
+      els.shieldSessionBadge.className = 'tab-badge-pill private';
+    } else if (activeTab?.containerId && activeTab.containerId !== 'default') {
+      els.shieldSessionBadge.textContent = `Container: ${activeTab.containerId}`;
+      els.shieldSessionBadge.className = 'tab-badge-pill container';
+    } else {
+      els.shieldSessionBadge.textContent = 'Standard Session';
+      els.shieldSessionBadge.className = 'tab-badge-pill';
+    }
+  }
+
   function renderTabs(state) {
+    const tabArr = state.tabs || [];
+    if (els.tabsCountNum) els.tabsCountNum.textContent = String(tabArr.length);
+    if (els.closedTabsCount) els.closedTabsCount.textContent = String(state.closedTabsCount || 0);
+    if (els.btnReopenClosedTop) els.btnReopenClosedTop.disabled = !(state.closedTabsCount > 0);
+    if (els.btnHubReopenTab) els.btnHubReopenTab.disabled = !(state.closedTabsCount > 0);
+
     els.tabsList.innerHTML = '';
-    for (const t of state.tabs || []) {
+    if (els.hubTabsList) els.hubTabsList.innerHTML = '';
+
+    for (const t of tabArr) {
       const div = document.createElement('div');
       div.className = `tab-item ${t.id === state.activeTabId ? 'active' : ''}`;
+      const prefix = t.isPrivate ? '🕵 ' : t.containerId && t.containerId !== 'default' ? `[${escapeHtml(t.containerId)}] ` : '';
       div.innerHTML = `
         ${t.hasActiveJob ? '<span class="tab-dot" title="Active job"></span>' : ''}
-        <span class="tab-title">${escapeHtml(t.title || t.url || 'New Tab')}</span>
+        <span class="tab-title">${prefix}${escapeHtml(t.title || t.url || 'New Tab')}</span>
         <button class="tab-close" title="Close Tab">×</button>
       `;
       div.addEventListener('click', (e) => {
@@ -322,6 +633,39 @@ for (const row of autodom.data) {
         }
       });
       els.tabsList.appendChild(div);
+
+      if (els.hubTabsList) {
+        const card = document.createElement('div');
+        card.className = `item-card ${t.id === state.activeTabId ? 'selected' : ''}`;
+        const pillHtml = t.isPrivate
+          ? '<span class="tab-badge-pill private">Private</span>'
+          : t.containerId && t.containerId !== 'default'
+          ? `<span class="tab-badge-pill container">${escapeHtml(t.containerId)}</span>`
+          : '<span class="tab-badge-pill">Standard</span>';
+        card.innerHTML = `
+          <div class="item-top">
+            <span class="item-title">${escapeHtml(t.title || 'New Tab')}</span>
+            <div class="btn-row-tight">
+              ${t.hasActiveJob ? '<span class="type-tag req">AutoDOM Active</span>' : ''}
+              ${pillHtml}
+            </div>
+          </div>
+          <div class="item-meta-row">
+            <span class="item-sub" style="flex:1;min-width:0;">${escapeHtml(t.url || '')}</span>
+            <button class="btn btn-xs btn-secondary close-tab-hub-btn" type="button">×</button>
+          </div>
+        `;
+        card.addEventListener('click', (e) => {
+          if (e.target.classList.contains('close-tab-hub-btn')) {
+            e.stopPropagation();
+            api.closeTab(t.id);
+          } else {
+            api.switchTab(t.id);
+            closeHub();
+          }
+        });
+        els.hubTabsList.appendChild(card);
+      }
     }
   }
 
@@ -703,16 +1047,23 @@ for (const row of autodom.data) {
       els.drawer.style.width = `${state.drawerWidth}px`;
       els.drawer.style.height = '';
     }
-    syncResponsiveToolbar();
 
     const tabSummary = (state.tabs || []).find((t) => t.id === state.activeTabId);
-    els.loadingBar.classList.toggle('hidden', !tabSummary?.isLoading);
+    const isLoading = Boolean(tabSummary?.isLoading);
+    els.loadingBar.classList.toggle('hidden', !isLoading);
+    if (els.iconReload && els.iconStopLoad) {
+      els.iconReload.classList.toggle('hidden', isLoading);
+      els.iconStopLoad.classList.toggle('hidden', !isLoading);
+    }
 
     if (state.activeTab) {
       if (document.activeElement !== els.urlInput) {
         els.urlInput.value = state.activeTab.url || '';
       }
-      updateOriginBadge(state.activeTab.url);
+      if (els.chromeHeader) {
+        els.chromeHeader.classList.toggle('is-private', Boolean(state.activeTab.isPrivate));
+      }
+      updateOriginBadge(state.activeTab.url, state.activeTab);
       els.btnBack.disabled = !tabSummary?.canGoBack;
       els.btnForward.disabled = !tabSummary?.canGoForward;
       const isDesktop = Boolean(state.activeTab.desktopMode);
@@ -720,12 +1071,33 @@ for (const row of autodom.data) {
       if (els.btnFitMobile) {
         els.btnFitMobile.classList.toggle('is-active', !isDesktop);
       }
+      const blockedCount = state.activeTab.blockedCount || 0;
+      if (els.shieldsCountBadge) {
+        els.shieldsCountBadge.textContent = String(blockedCount);
+        els.shieldsCountBadge.classList.toggle('hidden', blockedCount <= 0);
+      }
+      if (els.btnShields) {
+        els.btnShields.classList.toggle('is-off', state.activeTab.shieldsEnabled === false);
+      }
+      if (els.btnBookmarkStar) {
+        const bm = Boolean(state.activeTab.isBookmarked);
+        els.btnBookmarkStar.textContent = bm ? '★' : '☆';
+        els.btnBookmarkStar.classList.toggle('is-bookmarked', bm);
+      }
+      if (els.btnMenuBookmark) {
+        els.btnMenuBookmark.textContent = state.activeTab.isBookmarked ? 'Bookmarked ★' : 'Bookmark Page';
+      }
       els.passwordsDot.classList.toggle(
         'hidden',
         !(state.activeTab.siteCredentialsCount > 0 || state.pendingSaveCredential)
       );
       renderInspection(state.activeTab.lastInspection, state.activeTab.xrayVisible);
     }
+
+    if (els.btnImmersive) els.btnImmersive.classList.toggle('is-active', Boolean(state.immersiveMode));
+    if (els.btnMenuImmersive) els.btnMenuImmersive.classList.toggle('is-active', Boolean(state.immersiveMode));
+
+    syncResponsiveToolbar();
 
     if (state.pendingSaveCredential) {
       els.savePasswordBar.classList.remove('hidden');
@@ -737,6 +1109,11 @@ for (const row of autodom.data) {
 
     renderJob(state.activeJob);
     refreshVault();
+    if (!els.browserHub.classList.contains('hidden')) {
+      if (activeHubTab === 'shields') refreshShields();
+      else if (activeHubTab === 'bookmarks') refreshBookmarks();
+      else if (activeHubTab === 'history') refreshHistory();
+    }
   }
 
   // Draggable Drawer Resize
@@ -850,18 +1227,49 @@ for (const row of autodom.data) {
   window.addEventListener('resize', syncResponsiveToolbar);
 
   // Global Keyboard Shortcuts
+  function openFindBar() {
+    closeHub();
+    if (els.chromeHeader) els.chromeHeader.classList.remove('chrome-hidden');
+    els.findBar.classList.remove('hidden');
+    syncResponsiveToolbar();
+    els.findInput.focus();
+    els.findInput.select();
+  }
+
+  function closeFindBar() {
+    els.findBar.classList.add('hidden');
+    if (api.stopFindInPage) api.stopFindInPage();
+    els.findCount.textContent = '0 / 0';
+    syncResponsiveToolbar();
+  }
+
   window.addEventListener('keydown', (e) => {
     const mod = e.ctrlKey || e.metaKey;
     if (mod && e.key.toLowerCase() === 'l') {
       e.preventDefault();
+      if (els.chromeHeader) els.chromeHeader.classList.remove('chrome-hidden');
+      syncResponsiveToolbar();
       els.urlInput.focus();
       els.urlInput.select();
-    } else if (mod && e.key.toLowerCase() === 't') {
+    } else if (mod && e.key.toLowerCase() === 't' && !e.shiftKey) {
       e.preventDefault();
       api.newTab();
+    } else if (mod && e.shiftKey && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      api.newTab('', { isPrivate: true });
+    } else if (mod && e.shiftKey && e.key.toLowerCase() === 't') {
+      e.preventDefault();
+      if (api.reopenClosedTab) api.reopenClosedTab();
+    } else if (mod && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      openFindBar();
     } else if (mod && e.shiftKey && e.key.toLowerCase() === 'i') {
       e.preventDefault();
       els.btnInspect.click();
+    } else if (e.key === 'Escape' && !els.findBar.classList.contains('hidden')) {
+      closeFindBar();
+    } else if (e.key === 'Escape' && !els.browserHub.classList.contains('hidden')) {
+      closeHub();
     }
   });
 
@@ -926,15 +1334,96 @@ for (const row of autodom.data) {
     switchDrawerPanel('inspect');
     api.newTab();
   });
+  if (els.btnNewPrivateTop) {
+    els.btnNewPrivateTop.addEventListener('click', () => {
+      switchDrawerPanel('inspect');
+      api.newTab('', { isPrivate: true });
+    });
+  }
+  if (els.btnReopenClosedTop) {
+    els.btnReopenClosedTop.addEventListener('click', () => api.reopenClosedTab && api.reopenClosedTab());
+  }
   els.btnBack.addEventListener('click', () => api.goBack());
   els.btnForward.addEventListener('click', () => api.goForward());
-  els.btnReload.addEventListener('click', () => api.reload());
+  els.btnReload.addEventListener('click', () => {
+    const activeTabSummary = (shellState?.tabs || []).find((t) => t.id === shellState?.activeTabId);
+    if (activeTabSummary?.isLoading && api.stopLoading) api.stopLoading();
+    else api.reload();
+  });
   els.btnHome.addEventListener('click', () => api.navigate('autodom://home'));
   els.urlForm.addEventListener('submit', (e) => {
     e.preventDefault();
     api.navigate(els.urlInput.value);
     els.urlInput.blur();
   });
+
+  if (els.btnShields) {
+    els.btnShields.addEventListener('click', () => openHub('shields'));
+  }
+  if (els.btnTabSwitcher) {
+    els.btnTabSwitcher.addEventListener('click', () => openHub('tabs'));
+  }
+  if (els.btnBrowserMenu) {
+    els.btnBrowserMenu.addEventListener('click', () => openHub('menu'));
+  }
+  if (els.btnFindPage) {
+    els.btnFindPage.addEventListener('click', openFindBar);
+  }
+  if (els.btnDownloads) {
+    els.btnDownloads.addEventListener('click', () => openHub('downloads'));
+  }
+  const toggleImmersiveAction = async () => {
+    if (!api.setImmersive) return;
+    closeHub();
+    const next = !shellState?.immersiveMode;
+    await api.setImmersive(next);
+  };
+  if (els.btnImmersive) {
+    els.btnImmersive.addEventListener('click', toggleImmersiveAction);
+  }
+  if (els.btnBookmarkStar) {
+    els.btnBookmarkStar.addEventListener('click', async () => {
+      if (!api.toggleBookmark || !shellState?.activeTab?.url) return;
+      const res = await api.toggleBookmark({
+        title: shellState.activeTab.title,
+        url: shellState.activeTab.url,
+        folder: 'General',
+      });
+      showToast(res.bookmarked ? 'Bookmarked page' : 'Removed bookmark');
+    });
+  }
+
+  // Find Bar Listeners
+  if (els.findInput) {
+    els.findInput.addEventListener('input', () => {
+      const q = els.findInput.value;
+      if (!q) {
+        if (api.stopFindInPage) api.stopFindInPage();
+        els.findCount.textContent = '0 / 0';
+      } else if (api.findInPage) {
+        api.findInPage(q, { findNext: false, forward: true });
+      }
+    });
+    els.findInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && els.findInput.value && api.findInPage) {
+        e.preventDefault();
+        api.findInPage(els.findInput.value, { findNext: true, forward: !e.shiftKey });
+      }
+    });
+  }
+  if (els.btnFindPrev) {
+    els.btnFindPrev.addEventListener('click', () => {
+      if (els.findInput.value && api.findInPage) api.findInPage(els.findInput.value, { findNext: true, forward: false });
+    });
+  }
+  if (els.btnFindNext) {
+    els.btnFindNext.addEventListener('click', () => {
+      if (els.findInput.value && api.findInPage) api.findInPage(els.findInput.value, { findNext: true, forward: true });
+    });
+  }
+  if (els.btnFindClose) {
+    els.btnFindClose.addEventListener('click', closeFindBar);
+  }
 
   els.btnInspect.addEventListener('click', async () => {
     await api.inspectPage({ showXRay: true });
@@ -1232,6 +1721,164 @@ for (const row of autodom.data) {
     }
   });
 
+  // Browser Hub Events (Menu, Tab Switcher, Bookmarks, History, Downloads, Shields)
+  if (els.btnHubClose) {
+    els.btnHubClose.addEventListener('click', closeHub);
+  }
+  for (const hbtn of els.htabs) {
+    hbtn.addEventListener('click', () => openHub(hbtn.dataset.hub || 'menu'));
+  }
+
+  if (els.btnMenuHome) {
+    els.btnMenuHome.addEventListener('click', () => {
+      closeHub();
+      api.navigate('autodom://home');
+    });
+  }
+  if (els.btnMenuBookmark) {
+    els.btnMenuBookmark.addEventListener('click', async () => {
+      if (!api.toggleBookmark || !shellState?.activeTab?.url) return;
+      const res = await api.toggleBookmark({
+        title: shellState.activeTab.title,
+        url: shellState.activeTab.url,
+        folder: 'General',
+      });
+      showToast(res.bookmarked ? 'Bookmarked page' : 'Removed bookmark');
+    });
+  }
+  if (els.btnMenuFind) {
+    els.btnMenuFind.addEventListener('click', openFindBar);
+  }
+  if (els.btnMenuImmersive) {
+    els.btnMenuImmersive.addEventListener('click', toggleImmersiveAction);
+  }
+  if (els.btnMenuNewTab) {
+    els.btnMenuNewTab.addEventListener('click', () => {
+      closeHub();
+      switchDrawerPanel('inspect');
+      api.newTab();
+    });
+  }
+  if (els.btnMenuPrivateTab) {
+    els.btnMenuPrivateTab.addEventListener('click', () => {
+      closeHub();
+      switchDrawerPanel('inspect');
+      api.newTab('', { isPrivate: true });
+    });
+  }
+  if (els.btnMenuReopenTab) {
+    els.btnMenuReopenTab.addEventListener('click', () => {
+      closeHub();
+      if (api.reopenClosedTab) api.reopenClosedTab();
+    });
+  }
+  if (els.btnMenuPasswords) {
+    els.btnMenuPasswords.addEventListener('click', () => {
+      closeHub();
+      els.btnPasswords.click();
+    });
+  }
+  if (els.btnMenuBookmarks) els.btnMenuBookmarks.addEventListener('click', () => openHub('bookmarks'));
+  if (els.btnMenuHistory) els.btnMenuHistory.addEventListener('click', () => openHub('history'));
+  if (els.btnMenuDownloads) els.btnMenuDownloads.addEventListener('click', () => openHub('downloads'));
+  if (els.btnMenuShields) els.btnMenuShields.addEventListener('click', () => openHub('shields'));
+
+  if (els.btnHubNewTab) {
+    els.btnHubNewTab.addEventListener('click', () => {
+      closeHub();
+      api.newTab();
+    });
+  }
+  if (els.btnHubNewPrivate) {
+    els.btnHubNewPrivate.addEventListener('click', () => {
+      closeHub();
+      api.newTab('', { isPrivate: true });
+    });
+  }
+  if (els.btnHubReopenTab) {
+    els.btnHubReopenTab.addEventListener('click', () => {
+      closeHub();
+      if (api.reopenClosedTab) api.reopenClosedTab();
+    });
+  }
+  if (els.btnHubContainerTab) {
+    els.btnHubContainerTab.addEventListener('click', () => {
+      const containerId = els.selTabContainer.value || 'work';
+      closeHub();
+      api.newTab('', { containerId });
+    });
+  }
+
+  if (els.btnBmSave) {
+    els.btnBmSave.addEventListener('click', async () => {
+      try {
+        const url = els.bmUrl.value.trim() || shellState?.activeTab?.url || '';
+        const title = els.bmTitle.value.trim() || shellState?.activeTab?.title || url;
+        const folder = els.bmFolder.value.trim() || 'General';
+        await api.addBookmark({ url, title, folder });
+        els.bmTitle.value = '';
+        els.bmUrl.value = '';
+        await refreshBookmarks();
+        showToast('Bookmark saved');
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+  }
+  if (els.btnBmPin) {
+    els.btnBmPin.addEventListener('click', async () => {
+      const url = shellState?.activeTab?.url || '';
+      if (!url || !api.pinPortal) return;
+      await api.pinPortal({ title: shellState.activeTab.title || url, url });
+      showToast('Pinned current portal to Start Page');
+    });
+  }
+  if (els.bmSearch) els.bmSearch.addEventListener('input', refreshBookmarks);
+
+  if (els.histSearch) els.histSearch.addEventListener('input', refreshHistory);
+  if (els.btnHistClear) {
+    els.btnHistClear.addEventListener('click', async () => {
+      if (!api.clearHistory) return;
+      await api.clearHistory(els.selHistClearRange.value || 'all');
+      await refreshHistory();
+      showToast('History cleared');
+    });
+  }
+  if (els.btnDlClear) {
+    els.btnDlClear.addEventListener('click', async () => {
+      if (!api.clearDownloads) return;
+      await api.clearDownloads();
+      await refreshDownloads();
+    });
+  }
+
+  const updateSiteShields = () => {
+    if (!api.setShields) return;
+    api.setShields(shellState?.activeTab?.url || '', {
+      shieldsEnabled: els.chkShieldEnabled.checked,
+      blockAdsTrackers: els.chkShieldAds.checked,
+      blockPopups: els.chkShieldPopups.checked,
+      isolateThirdParty: els.chkShieldCookies.checked,
+    });
+  };
+  for (const chk of [els.chkShieldEnabled, els.chkShieldAds, els.chkShieldPopups, els.chkShieldCookies]) {
+    if (chk) chk.addEventListener('change', updateSiteShields);
+  }
+  if (els.btnShieldOpenPrivate) {
+    els.btnShieldOpenPrivate.addEventListener('click', () => {
+      const url = shellState?.activeTab?.url || '';
+      closeHub();
+      api.newTab(url, { isPrivate: true });
+    });
+  }
+  if (els.btnShieldOpenWork) {
+    els.btnShieldOpenWork.addEventListener('click', () => {
+      const url = shellState?.activeTab?.url || '';
+      closeHub();
+      api.newTab(url, { containerId: 'work' });
+    });
+  }
+
   // Events from Host
   api.onEvent((channel, data) => {
     if (channel === 'shell:state-updated') {
@@ -1250,6 +1897,14 @@ for (const row of autodom.data) {
       });
     } else if (channel === 'autodom:toast') {
       showToast(data.message, data.type === 'warn');
+    } else if (channel === 'browser:find-result') {
+      if (els.findCount && data) {
+        els.findCount.textContent = `${data.activeMatchOrdinal || 0} / ${data.matches || 0}`;
+      }
+    } else if (channel === 'browser:downloads-updated') {
+      if (!els.browserHub.classList.contains('hidden') && activeHubTab === 'downloads') {
+        refreshDownloads();
+      }
     }
   });
 

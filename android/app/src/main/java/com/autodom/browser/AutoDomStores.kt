@@ -567,3 +567,324 @@ class AndroidVaultStore(context: Context) {
         return removed
     }
 }
+
+class AndroidBrowserDataStore(context: Context) {
+    private val prefs = context.getSharedPreferences("autodom_browser_data_store", Context.MODE_PRIVATE)
+    private val bookmarks = LinkedHashMap<String, JSONObject>()
+    private val history = mutableListOf<JSONObject>()
+    private val pinned = LinkedHashMap<String, JSONObject>()
+    private val downloads = mutableListOf<JSONObject>()
+    private val originShields = LinkedHashMap<String, JSONObject>()
+    private var defaultShields = JSONObject()
+        .put("shieldsEnabled", true)
+        .put("blockAdsTrackers", true)
+        .put("blockPopups", true)
+        .put("isolateThirdParty", true)
+
+    init {
+        load()
+    }
+
+    private fun normalizeOrigin(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return try {
+            val u = URI(raw.trim())
+            if (u.scheme.isNullOrBlank() || u.host.isNullOrBlank()) ""
+            else if (u.port > 0) "${u.scheme}://${u.host}:${u.port}"
+            else "${u.scheme}://${u.host}"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    @Synchronized
+    private fun load() {
+        val raw = prefs.getString("data_json", null) ?: return
+        try {
+            val root = JSONObject(raw)
+            root.optJSONArray("bookmarks")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id")
+                    if (id.isNotEmpty()) bookmarks[id] = o
+                }
+            }
+            root.optJSONArray("history")?.let { arr ->
+                for (i in 0 until minOf(arr.length(), 500)) {
+                    arr.optJSONObject(i)?.let { history.add(it) }
+                }
+            }
+            root.optJSONArray("pinned")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val url = o.optString("url")
+                    if (url.isNotEmpty()) pinned[url] = o
+                }
+            }
+            root.optJSONArray("downloads")?.let { arr ->
+                for (i in 0 until minOf(arr.length(), 100)) {
+                    arr.optJSONObject(i)?.let { downloads.add(it) }
+                }
+            }
+            root.optJSONObject("defaultShields")?.let { ds ->
+                defaultShields = JSONObject(ds.toString())
+            }
+            root.optJSONObject("originShields")?.let { os ->
+                val it = os.keys()
+                while (it.hasNext()) {
+                    val k = it.next()
+                    os.optJSONObject(k)?.let { v -> originShields[k] = v }
+                }
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    @Synchronized
+    private fun save() {
+        val root = JSONObject()
+        val bmArr = JSONArray().apply { bookmarks.values.forEach { put(it) } }
+        val hArr = JSONArray().apply { history.take(500).forEach { put(it) } }
+        val pArr = JSONArray().apply { pinned.values.forEach { put(it) } }
+        val dArr = JSONArray().apply { downloads.take(100).forEach { put(it) } }
+        val osObj = JSONObject().apply { originShields.forEach { (k, v) -> put(k, v) } }
+        root.put("version", 1)
+            .put("bookmarks", bmArr)
+            .put("history", hArr)
+            .put("pinned", pArr)
+            .put("downloads", dArr)
+            .put("defaultShields", defaultShields)
+            .put("originShields", osObj)
+        prefs.edit().putString("data_json", root.toString()).commit()
+    }
+
+    @Synchronized
+    fun listFolders(): JSONArray {
+        val set = linkedSetOf("General", "Portals")
+        for (b in bookmarks.values) {
+            val f = b.optString("folder").trim()
+            if (f.isNotEmpty()) set.add(f)
+        }
+        return JSONArray().apply { set.sorted().forEach { put(it) } }
+    }
+
+    @Synchronized
+    fun listBookmarks(folder: String? = null, query: String = ""): JSONArray {
+        val q = query.trim().lowercase()
+        val filtered = bookmarks.values.filter { b ->
+            val fMatch = folder.isNullOrBlank() || folder == "All" || b.optString("folder") == folder
+            val qMatch = q.isEmpty() || "${b.optString("title")} ${b.optString("url")} ${b.optString("folder")}".lowercase().contains(q)
+            fMatch && qMatch
+        }.sortedByDescending { it.optLong("updatedAt", 0L) }
+        return JSONArray().apply { filtered.forEach { put(JSONObject(it.toString())) } }
+    }
+
+    @Synchronized
+    fun findBookmarkByUrl(url: String): JSONObject? {
+        val u = url.trim()
+        val found = bookmarks.values.firstOrNull { it.optString("url") == u }
+        return found?.let { JSONObject(it.toString()) }
+    }
+
+    @Synchronized
+    fun addBookmark(input: JSONObject): JSONObject {
+        val url = input.optString("url").trim()
+        require(url.isNotEmpty()) { "Valid bookmark URL is required" }
+        val title = input.optString("title").trim().ifEmpty { url }
+        val folder = input.optString("folder").trim().ifEmpty { "General" }
+        val existing = bookmarks.values.firstOrNull { it.optString("url") == url }
+        val now = System.currentTimeMillis()
+        val id = existing?.optString("id") ?: UUID.randomUUID().toString()
+        val rec = JSONObject().apply {
+            put("id", id)
+            put("url", url)
+            put("title", title)
+            put("folder", folder)
+            put("createdAt", existing?.optLong("createdAt", now) ?: now)
+            put("updatedAt", now)
+        }
+        bookmarks[id] = rec
+        save()
+        return JSONObject(rec.toString())
+    }
+
+    @Synchronized
+    fun toggleBookmark(input: JSONObject): JSONObject {
+        val url = input.optString("url").trim()
+        val existing = bookmarks.values.firstOrNull { it.optString("url") == url }
+        return if (existing != null) {
+            bookmarks.remove(existing.optString("id"))
+            save()
+            JSONObject().put("bookmarked", false).put("item", JSONObject.NULL)
+        } else {
+            val saved = addBookmark(input)
+            JSONObject().put("bookmarked", true).put("item", saved)
+        }
+    }
+
+    @Synchronized
+    fun deleteBookmark(id: String): Boolean {
+        val removed = bookmarks.remove(id) != null
+        if (removed) save()
+        return removed
+    }
+
+    @Synchronized
+    fun recordVisit(url: String, title: String, isPrivate: Boolean) {
+        if (isPrivate) return
+        val u = url.trim()
+        if (u.isEmpty() || u.startsWith("about:") || u.startsWith("data:") || u.startsWith("javascript:")) return
+        val cleanTitle = title.trim().ifEmpty { u }
+        val now = System.currentTimeMillis()
+        if (history.isNotEmpty() && history[0].optString("url") == u && (now - history[0].optLong("visitedAt", 0L)) < 120_000L) {
+            history[0].put("title", cleanTitle).put("visitedAt", now)
+            save()
+            return
+        }
+        val entry = JSONObject()
+            .put("id", UUID.randomUUID().toString())
+            .put("url", u)
+            .put("title", cleanTitle)
+            .put("visitedAt", now)
+        history.add(0, entry)
+        while (history.size > 500) history.removeAt(history.lastIndex)
+        save()
+    }
+
+    @Synchronized
+    fun searchHistory(query: String = ""): JSONArray {
+        val q = query.trim().lowercase()
+        val rows = history.filter { q.isEmpty() || "${it.optString("title")} ${it.optString("url")}".lowercase().contains(q) }.take(120)
+        return JSONArray().apply { rows.forEach { put(JSONObject(it.toString())) } }
+    }
+
+    @Synchronized
+    fun deleteHistoryEntry(id: String): Boolean {
+        val before = history.size
+        history.removeAll { it.optString("id") == id }
+        val changed = history.size != before
+        if (changed) save()
+        return changed
+    }
+
+    @Synchronized
+    fun clearHistory(range: String = "all"): Int {
+        val now = System.currentTimeMillis()
+        when (range) {
+            "hour" -> history.removeAll { it.optLong("visitedAt", 0L) >= now - 3_600_000L }
+            "day" -> history.removeAll { it.optLong("visitedAt", 0L) >= now - 86_400_000L }
+            else -> history.clear()
+        }
+        save()
+        return history.size
+    }
+
+    @Synchronized
+    fun pinPortal(input: JSONObject): JSONObject {
+        val url = input.optString("url").trim()
+        val title = input.optString("title").trim().ifEmpty { url }
+        val item = JSONObject().put("url", url).put("title", title).put("addedAt", System.currentTimeMillis())
+        pinned[url] = item
+        save()
+        return item
+    }
+
+    @Synchronized
+    fun listPinned(): JSONArray = JSONArray().apply { pinned.values.forEach { put(JSONObject(it.toString())) } }
+
+    @Synchronized
+    fun unpinPortal(url: String): Boolean {
+        val removed = pinned.remove(url.trim()) != null
+        if (removed) save()
+        return removed
+    }
+
+    @Synchronized
+    fun addDownload(item: JSONObject): JSONObject {
+        val rec = JSONObject(item.toString()).apply {
+            if (optString("id").isEmpty()) put("id", UUID.randomUUID().toString())
+            put("startedAt", System.currentTimeMillis())
+            put("updatedAt", System.currentTimeMillis())
+        }
+        downloads.add(0, rec)
+        while (downloads.size > 100) downloads.removeAt(downloads.lastIndex)
+        save()
+        return JSONObject(rec.toString())
+    }
+
+    @Synchronized
+    fun listDownloads(): JSONArray = JSONArray().apply { downloads.forEach { put(JSONObject(it.toString())) } }
+
+    @Synchronized
+    fun deleteDownload(id: String): Boolean {
+        val before = downloads.size
+        downloads.removeAll { it.optString("id") == id }
+        val changed = downloads.size != before
+        if (changed) save()
+        return changed
+    }
+
+    @Synchronized
+    fun clearDownloads(): Boolean {
+        downloads.clear()
+        save()
+        return true
+    }
+
+    @Synchronized
+    fun getShieldsForOrigin(urlOrOrigin: String?): JSONObject {
+        val origin = normalizeOrigin(urlOrOrigin)
+        val ov = if (origin.isNotEmpty()) originShields[origin] else null
+        return JSONObject().apply {
+            put("origin", origin)
+            put("shieldsEnabled", ov?.optBoolean("shieldsEnabled", defaultShields.optBoolean("shieldsEnabled", true)) ?: defaultShields.optBoolean("shieldsEnabled", true))
+            put("blockAdsTrackers", ov?.optBoolean("blockAdsTrackers", defaultShields.optBoolean("blockAdsTrackers", true)) ?: defaultShields.optBoolean("blockAdsTrackers", true))
+            put("blockPopups", ov?.optBoolean("blockPopups", defaultShields.optBoolean("blockPopups", true)) ?: defaultShields.optBoolean("blockPopups", true))
+            put("isolateThirdParty", ov?.optBoolean("isolateThirdParty", defaultShields.optBoolean("isolateThirdParty", true)) ?: defaultShields.optBoolean("isolateThirdParty", true))
+        }
+    }
+
+    @Synchronized
+    fun setShieldsForOrigin(urlOrOrigin: String?, patch: JSONObject): JSONObject {
+        val origin = normalizeOrigin(urlOrOrigin)
+        if (origin.isEmpty()) return defaultShields
+        val prev = originShields[origin] ?: JSONObject()
+        val next = JSONObject(prev.toString())
+        for (k in listOf("shieldsEnabled", "blockAdsTrackers", "blockPopups", "isolateThirdParty")) {
+            if (patch.has(k)) next.put(k, patch.optBoolean(k))
+        }
+        originShields[origin] = next
+        save()
+        return getShieldsForOrigin(origin)
+    }
+
+    companion object {
+        private val AD_HOSTS = setOf(
+            "doubleclick.net", "googlesyndication.com", "googleadservices.com",
+            "google-analytics.com", "googletagmanager.com", "googletagservices.com",
+            "adservice.google.com", "connect.facebook.net", "ads.twitter.com",
+            "analytics.twitter.com", "bat.bing.com", "hotjar.com", "mixpanel.com",
+            "segment.io", "segment.com", "amplitude.com", "criteo.com", "taboola.com",
+            "outbrain.com", "scorecardresearch.com", "quantserve.com", "adnxs.com",
+            "pubmatic.com", "rubiconproject.com", "openx.net", "amazon-adsystem.com", "clarity.ms"
+        )
+        private val TRACKER_PATH = Regex("/(gtag/js|analytics\\.js|fbevents\\.js|pagead/|adserver|ads/|telemetry|tracking|beacon)", RegexOption.IGNORE_CASE)
+        private val TRACKER_SUB = Regex("^(ads?|adservice|analytics|metrics|pixel|tracker|telemetry)\\.", RegexOption.IGNORE_CASE)
+
+        fun shouldBlockRequest(requestUrl: String?, firstPartyUrl: String?, shields: JSONObject?): Boolean {
+            if (requestUrl.isNullOrBlank() || shields == null) return false
+            if (!shields.optBoolean("shieldsEnabled", true) || !shields.optBoolean("blockAdsTrackers", true)) return false
+            return try {
+                val u = URI(requestUrl)
+                val host = (u.host ?: "").lowercase()
+                if (host.isEmpty() || host == "127.0.0.1" || host == "localhost") return false
+                if (AD_HOSTS.any { host == it || host.endsWith(".$it") }) return true
+                val topHost = try { URI(firstPartyUrl ?: "").host?.lowercase() ?: "" } catch (_: Exception) { "" }
+                val thirdParty = topHost.isNotEmpty() && host != topHost && !host.endsWith(".$topHost") && !topHost.endsWith(".$host")
+                thirdParty && (TRACKER_SUB.containsMatchIn(host) || TRACKER_PATH.containsMatchIn(u.path ?: ""))
+            } catch (_: Exception) {
+                false
+            }
+        }
+    }
+}

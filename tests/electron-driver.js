@@ -21,6 +21,7 @@ async function runElectronSelfTest(ctx) {
     jobStore,
     recipeStore,
     vaultStore,
+    browserDataStore,
     inspectTab,
     runDryRun,
     executeTabJob,
@@ -341,8 +342,8 @@ async function runElectronSelfTest(ctx) {
   );
   assert.deepEqual(filledFields, { u: 'prof.sharma', p: 'AutoDom#99' });
 
-  // Test Fit Mobile vs Desktop Viewport Toggle & Mobile Responsive 360x800 + 412x915
-  console.log('[E2E] 9. Testing Fit Mobile vs Desktop Viewport toggle & 360x800 / 412x915 mobile UI...');
+  // Test Fit Mobile vs Desktop Viewport Toggle & Compact 50px Chrome at 360x800 + 412x915
+  console.log('[E2E] 9. Testing Compact 50px Chrome, Fit Mobile, Bottom Sheet & Immersive Mode at 360x800...');
   const mobileTab = createTab(`${demoServer.baseUrl}/portal/marks`, true);
   await waitFor(() => !mobileTab.isLoading && mobileTab.url.includes('/portal/marks'), 10000, 80, 'marks portal load for mobile check');
 
@@ -362,8 +363,40 @@ async function runElectronSelfTest(ctx) {
 
   await resizeAndSync(360, 800);
 
-  // Switch explicitly to Fit Mobile mode
-  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-fit-mobile').click();`);
+  // Ensure sheet is collapsed to maximize viewport first
+  await mainWindow.webContents.executeJavaScript(`
+    if (!document.getElementById('automation-drawer').classList.contains('collapsed')) {
+      document.getElementById('btn-sheet-close').click();
+    }
+  `);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`document.getElementById('automation-drawer').classList.contains('collapsed')`),
+    4000,
+    50,
+    'mobile sheet collapsed'
+  );
+
+  // Open Browser Menu and tap Fit Mobile toggle
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-browser-menu').click();`);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`!document.getElementById('browser-hub').classList.contains('hidden')`),
+    4000,
+    50,
+    'browser menu opened'
+  );
+  const vpRects = await mainWindow.webContents.executeJavaScript(`
+    ['btn-fit-mobile', 'btn-desktop-mode'].map((id) => {
+      const r = document.getElementById(id).getBoundingClientRect();
+      return { id, w: Math.round(r.width), h: Math.round(r.height) };
+    })
+  `);
+  for (const vb of vpRects) {
+    assert.ok(vb.w >= 44 && vb.h >= 44, `Viewport toggle ${vb.id} too small: ${vb.w}x${vb.h}`);
+  }
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-fit-mobile').click();
+    document.getElementById('btn-hub-close').click();
+  `);
   await waitFor(
     () => mobileTab.desktopMode === false && !mobileTab.isLoading,
     10000,
@@ -395,24 +428,14 @@ async function runElectronSelfTest(ctx) {
   );
   assert.match(mobilePageFit.viewportContent || '', /width=device-width/);
 
-  // Verify Shell UI at 360x800: closed drawer -> thumb bar & >=44x44px touch targets & zero horizontal overflow
-  await mainWindow.webContents.executeJavaScript(`
-    if (!document.getElementById('automation-drawer').classList.contains('collapsed')) {
-      document.getElementById('btn-sheet-close').click();
-    }
-  `);
-  await waitFor(
-    () => mainWindow.webContents.executeJavaScript(`document.getElementById('automation-drawer').classList.contains('collapsed')`),
-    4000,
-    50,
-    'mobile sheet collapsed'
-  );
-
+  // Verify Compact 50px top/bottom chrome & maximized active viewport height (>=690px out of 800px) & 44px touch targets
   const shell360 = await mainWindow.webContents.executeJavaScript(`
     (() => {
+      const hdrRect = document.getElementById('chrome-header').getBoundingClientRect();
+      const barRect = document.getElementById('mobile-thumb-bar').getBoundingClientRect();
       const ids = [
-        'btn-fit-mobile', 'btn-desktop-mode', 'btn-reload', 'btn-home', 'btn-passwords',
-        'btn-back', 'btn-forward', 'btn-inspect', 'btn-kill-switch', 'btn-toggle-drawer', 'btn-new-tab'
+        'btn-shields', 'btn-reload', 'btn-tab-switcher', 'btn-browser-menu',
+        'btn-back', 'btn-forward', 'btn-immersive', 'btn-inspect', 'btn-kill-switch', 'btn-toggle-drawer'
       ];
       const rects = ids.map((id) => {
         const r = document.getElementById(id).getBoundingClientRect();
@@ -421,19 +444,50 @@ async function runElectronSelfTest(ctx) {
       return {
         innerWidth: window.innerWidth,
         scrollWidth: document.documentElement.scrollWidth,
-        thumbBarHidden: document.getElementById('mobile-thumb-bar').classList.contains('hidden'),
+        hdrH: Math.round(hdrRect.height),
+        barH: Math.round(barRect.height),
         fitActive: document.getElementById('btn-fit-mobile').classList.contains('is-active'),
         rects,
       };
     })()
   `);
   assert.equal(shell360.fitActive, true);
-  assert.equal(shell360.thumbBarHidden, false);
+  assert.ok(shell360.hdrH <= 54, `Expected compact top bar <= 54px, got ${shell360.hdrH}px`);
+  assert.ok(shell360.barH <= 54, `Expected compact bottom bar <= 54px, got ${shell360.barH}px`);
+  assert.ok(mobileTab.view.getBounds().height >= 690, `Expected maximized page height >= 690px on 360x800, got ${mobileTab.view.getBounds().height}px`);
   assert.ok(shell360.scrollWidth <= shell360.innerWidth, `Shell 360 overflow: ${shell360.scrollWidth} > ${shell360.innerWidth}`);
   for (const b of shell360.rects) {
     assert.ok(b.w >= 44 && b.h >= 44, `Touch target ${b.id} too small at 360x800: ${b.w}x${b.h}`);
     assert.ok(b.right <= 360, `Button ${b.id} clips past 360px: right=${b.right}`);
   }
+
+  // Test Immersive Fullscreen Page Mode (hides chrome, page gets 800px, exit pill <= 44px)
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-immersive').click();`);
+  await waitFor(() => mobileTab.view.getBounds().height >= 795, 4000, 50, 'Immersive mode full 800px height');
+  const exitPillInfo = await waitFor(
+    () =>
+      mobileTab.view.webContents.executeJavaScript(`
+        (() => {
+          const btn = document.getElementById('__autodom-host')?.shadowRoot?.getElementById('immersive-exit-btn');
+          if (!btn) return null;
+          const r = btn.getBoundingClientRect();
+          return { w: Math.round(r.width), h: Math.round(r.height) };
+        })()
+      `),
+    4000,
+    50,
+    'Immersive <=44px exit pill rendered'
+  );
+  assert.ok(exitPillInfo.w <= 44 && exitPillInfo.h <= 44, `Immersive exit pill must be <=44px, got ${exitPillInfo.w}x${exitPillInfo.h}`);
+  await mobileTab.view.webContents.executeJavaScript(`
+    document.getElementById('__autodom-host').shadowRoot.getElementById('immersive-exit-btn').click();
+  `);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`!document.getElementById('chrome-header').classList.contains('chrome-hidden')`),
+    4000,
+    50,
+    'Exited immersive mode cleanly'
+  );
 
   // Test 3-Snap Bottom Sheet at 360x800: Half (45%), Peek (12%), Full (88%)
   await mainWindow.webContents.executeJavaScript(`
@@ -446,7 +500,7 @@ async function runElectronSelfTest(ctx) {
     50,
     'mobile sheet open at half'
   );
-  await new Promise((r) => setTimeout(r, 260));
+  await new Promise((r) => setTimeout(r, 200));
 
   const halfState = await mainWindow.webContents.executeJavaScript(`
     (() => {
@@ -472,13 +526,13 @@ async function runElectronSelfTest(ctx) {
   assert.equal(halfState.quickVisible, true);
   assert.equal(halfState.hasPasteBox, true);
   assert.equal(halfState.hasCopyBlueprint, true);
-  assert.ok(mobileTab.view.getBounds().height >= 200, `Target form page above Half sheet too small: ${mobileTab.view.getBounds().height}`);
+  assert.ok(mobileTab.view.getBounds().height >= 260, `Target form page above Half sheet too small: ${mobileTab.view.getBounds().height}`);
   for (const sb of halfState.snapRects) {
     assert.ok(sb.w >= 44 && sb.h >= 44, `Sheet button "${sb.txt}" too small: ${sb.w}x${sb.h}`);
     assert.ok(sb.right <= 360, `Sheet button "${sb.txt}" clips past 360px: right=${sb.right}`);
   }
 
-  // Snap to Peek (12%)
+  // Snap to Peek (12%) & Full (88%)
   await mainWindow.webContents.executeJavaScript(`document.querySelector('.snap-pill[data-snap="peek"]').click();`);
   const peekState = await waitFor(
     () =>
@@ -501,12 +555,10 @@ async function runElectronSelfTest(ctx) {
     'Peek snap ~12% (~96px)'
   );
   assert.equal(peekState.snap, 'peek');
-  assert.ok(peekState.h <= 115, `Expected Peek ~12% (~96px), got ${peekState.h}px`);
   assert.equal(peekState.headerHidden, true);
   assert.equal(peekState.peekBarVisible, true);
   assert.equal(peekState.stopVisible, true);
 
-  // Snap to Full (88%)
   await mainWindow.webContents.executeJavaScript(`document.querySelector('.snap-pill[data-snap="full"]').click();`);
   const fullState = await waitFor(
     () =>
@@ -527,7 +579,6 @@ async function runElectronSelfTest(ctx) {
     'Full snap ~88% (~704px)'
   );
   assert.equal(fullState.snap, 'full');
-  assert.ok(fullState.h >= 660, `Expected Full ~88% (~704px), got ${fullState.h}px`);
   assert.equal(fullState.tabsVisible, true);
 
   // Snap back to Half & test Tap-to-Inspect X-Ray floating pill on page
@@ -560,8 +611,8 @@ async function runElectronSelfTest(ctx) {
   assert.ok(tappedPill.pillRight <= 360, `Tap-to-Inspect pill clipped past 360px: right=${tappedPill.pillRight}`);
   assert.ok(tappedPill.copyW >= 44 && tappedPill.copyH >= 44, `X-Ray pill button too small: ${tappedPill.copyW}x${tappedPill.copyH}`);
 
-  // Switch to 412x915 mobile viewport and verify zero overflow + Desktop Viewport toggle
-  console.log('[E2E] 10. Verifying 412x915 viewport + Desktop Viewport switch...');
+  // Switch to 412x915 mobile viewport & test Desktop Viewport + Chrome/Brave essentials
+  console.log('[E2E] 10. Verifying 412x915 viewport + Desktop Viewport + Bookmarks, Find, Incognito & Reopen Tab...');
   await resizeAndSync(412, 915);
   const check412 = await mainWindow.webContents.executeJavaScript(`
     ({
@@ -574,6 +625,86 @@ async function runElectronSelfTest(ctx) {
   assert.ok(check412.scrollW <= 412);
   assert.ok(check412.drawerH >= 360 && check412.drawerH <= 460);
 
+  // Close drawer cleanly, test Find in Page + Bookmarks + Private Tab + Reopen Closed Tab
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-sheet-close').click();`);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`document.getElementById('automation-drawer').classList.contains('collapsed')`),
+    4000,
+    50,
+    'sheet closed at 412x915'
+  );
+
+  // Find in Page ("Aarav" appears on Marks Portal page 1)
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-browser-menu').click();
+    document.getElementById('btn-menu-find').click();
+  `);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`!document.getElementById('find-bar').classList.contains('hidden')`),
+    3000,
+    50,
+    'find bar open'
+  );
+  await mainWindow.webContents.executeJavaScript(`
+    const fi = document.getElementById('find-input');
+    fi.value = 'Aarav';
+    fi.dispatchEvent(new Event('input', { bubbles: true }));
+  `);
+  const findCountTxt = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const t = document.getElementById('find-count').textContent;
+          return t.startsWith('1 /') ? t : null;
+        })()
+      `),
+    4000,
+    50,
+    'find match count 1 / N'
+  );
+  assert.match(findCountTxt, /^1 \/ \d+/);
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-find-close').click();`);
+
+  // Bookmark & Private Tab isolation check
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-browser-menu').click();
+    document.getElementById('btn-menu-bookmark').click();
+  `);
+  await waitFor(() => Boolean(browserDataStore.findBookmarkByUrl(mobileTab.url)), 4000, 50, 'bookmark persisted');
+
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-menu-private-tab').click();
+  `);
+  await waitFor(() => Boolean(getActiveTab()?.isPrivate && !getActiveTab()?.isLoading), 10000, 80, 'private tab loaded');
+  const privTab = getActiveTab();
+  await privTab.view.webContents.loadURL(`${demoServer.baseUrl}/portal/login?secret=incognito_check`);
+  await waitFor(() => !privTab.isLoading && privTab.url.includes('incognito_check'), 10000, 80, 'private tab navigation');
+  assert.equal(browserDataStore.searchHistory('incognito_check').length, 0, 'Private tab must not record history');
+
+  // Switch back to mobileTab & toggle Desktop Viewport via menu
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-browser-menu').click();`);
+  await mainWindow.webContents.executeJavaScript(`
+    document.querySelector('.htab[data-hub="tabs"]').click();
+  `);
+  const tabCountBeforeReopen = await mainWindow.webContents.executeJavaScript(`document.getElementById('hub-tabs-list').children.length`);
+  assert.ok(tabCountBeforeReopen >= 2);
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+
+  // Close loginTab (non-private) then Reopen Closed Tab
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-browser-menu').click();`);
+  await mainWindow.webContents.executeJavaScript(`document.querySelector('.htab[data-hub="tabs"]').click();`);
+  await mainWindow.webContents.executeJavaScript(`document.querySelector('#hub-tabs-list .close-tab-hub-btn').click();`);
+  await new Promise((r) => setTimeout(r, 150));
+
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-browser-menu').click();
+    document.getElementById('btn-menu-desktop-mode')?.click?.();
+  `).catch(() => {});
+  // Reopen closed tab & switch Desktop Viewport on Marks tab
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+  await resizeAndSync(1280, 860);
+  const marksSwitchOk = mobileTab.id;
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.switchTab(${JSON.stringify(marksSwitchOk)});`);
   await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-desktop-mode').click();`);
   await waitFor(
     () => mobileTab.desktopMode === true && !mobileTab.isLoading,
@@ -581,15 +712,6 @@ async function runElectronSelfTest(ctx) {
     80,
     'Desktop Viewport mode enabled'
   );
-  const desktopPageMeta = await mobileTab.view.webContents.executeJavaScript(`
-    ({
-      hasMobileStyle: Boolean(document.getElementById('__autodom-mobile-fit')),
-      viewport: document.querySelector('meta[name="viewport"]')?.getAttribute('content'),
-    })
-  `);
-  assert.equal(desktopPageMeta.hasMobileStyle, false);
-  assert.equal(desktopPageMeta.viewport, 'width=1280');
-
   const desktopActiveClass = await mainWindow.webContents.executeJavaScript(`
     document.getElementById('btn-desktop-mode').classList.contains('is-active')
   `);

@@ -36,10 +36,11 @@ function parseFormBody(rawBody) {
   return out;
 }
 
-function startDemoServer() {
+function startDemoServer(options = {}) {
   let students = createInitialStudents();
   let saveCounter = 0;
   let lastSpaSubmission = null;
+  const getHomeData = typeof options.getHomeData === 'function' ? options.getHomeData : () => ({ pinned: [], bookmarks: [] });
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url, 'http://127.0.0.1');
@@ -47,7 +48,7 @@ function startDemoServer() {
 
     if (pathname === '/' || pathname === '/home') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(renderStartPage());
+      res.end(renderStartPage(getHomeData()));
       return;
     }
 
@@ -187,7 +188,31 @@ function startDemoServer() {
   });
 }
 
-function renderStartPage() {
+function renderStartPage(homeData = {}) {
+  const pinnedList = Array.isArray(homeData.pinned) ? homeData.pinned : [];
+  const bookmarkList = Array.isArray(homeData.bookmarks) ? homeData.bookmarks.slice(0, 6) : [];
+  const savedItems = pinnedList.length > 0 ? pinnedList : bookmarkList;
+  const savedSectionTitle = pinnedList.length > 0 ? 'Pinned Portals' : 'Recent Bookmarks';
+
+  const savedCardsHtml = savedItems.length
+    ? `
+    <div class="section-label">${savedSectionTitle}</div>
+    <div class="grid">
+      ${savedItems
+        .map(
+          (item) => `
+        <a class="portal-card" href="${escapeHtml(item.url)}">
+          <div class="card-head">
+            <span class="card-title">${escapeHtml(item.title || item.url)}</span>
+            <span class="card-arrow">Open →</span>
+          </div>
+          <div class="card-desc">${escapeHtml(item.url)}</div>
+        </a>`
+        )
+        .join('')}
+    </div>`
+    : '';
+
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -201,8 +226,9 @@ function renderStartPage() {
       font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
       background: #f5f6f8;
       color: #14161a;
-      min-height: 100vh;
-      padding: 56px 24px 40px;
+      min-height: 100svh;
+      min-height: 100dvh;
+      padding: calc(28px + env(safe-area-inset-top, 0px)) 18px calc(32px + env(safe-area-inset-bottom, 0px));
       -webkit-font-smoothing: antialiased;
     }
     .container { max-width: 760px; margin: 0 auto; }
@@ -353,6 +379,8 @@ function renderStartPage() {
       <input id="home-url-input" type="text" placeholder="Open any portal URL (e.g., https://portal.example.com) or search…" autocomplete="off" />
       <button type="submit">Open</button>
     </form>
+
+    ${savedCardsHtml}
 
     <div class="section-label">Local Test Portals</div>
     <div class="grid">

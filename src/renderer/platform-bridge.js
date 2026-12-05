@@ -2,17 +2,20 @@
   'use strict';
 
   function measureShellInsets() {
-    const hdr = document.querySelector('.chrome-header');
+    const hdr = document.getElementById('chrome-header');
     const drawer = document.getElementById('automation-drawer');
     const thumbBar = document.getElementById('mobile-thumb-bar');
+    const hub = document.getElementById('browser-hub');
     const isMobile = window.innerWidth < 768;
 
-    const top = hdr ? Math.ceil(hdr.getBoundingClientRect().height) : 86;
+    const overlayOpen = Boolean(hub && !hub.classList.contains('hidden'));
+    const chromeHidden = hdr && hdr.classList.contains('chrome-hidden');
+    const top = hdr && !chromeHidden ? Math.ceil(hdr.getBoundingClientRect().height) : 0;
     let bottom = 0;
 
     if (isMobile) {
       const drawerVisible = drawer && !drawer.classList.contains('collapsed');
-      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden');
+      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden') && !thumbBar.classList.contains('chrome-hidden');
       if (drawerVisible) {
         bottom = Math.ceil(drawer.getBoundingClientRect().height);
       } else if (thumbVisible) {
@@ -24,19 +27,21 @@
       top: Math.max(0, top),
       bottom: Math.max(0, bottom),
       isMobile,
+      overlayOpen,
     };
   }
 
   function bindLayoutObserver(reportFn) {
     const install = () => {
-      const hdr = document.querySelector('.chrome-header');
+      const hdr = document.getElementById('chrome-header');
       const drawer = document.getElementById('automation-drawer');
       const thumbBar = document.getElementById('mobile-thumb-bar');
+      const hub = document.getElementById('browser-hub');
       let lastKey = '';
 
       const push = () => {
         const insets = measureShellInsets();
-        const key = `${insets.top}:${insets.bottom}:${insets.isMobile}`;
+        const key = `${insets.top}:${insets.bottom}:${insets.isMobile}:${insets.overlayOpen}`;
         if (key !== lastKey) {
           lastKey = key;
           reportFn(insets);
@@ -52,8 +57,10 @@
       }
       if (typeof MutationObserver === 'function') {
         const mo = new MutationObserver(push);
+        if (hdr) mo.observe(hdr, { attributes: true, attributeFilter: ['class', 'style'] });
         if (drawer) mo.observe(drawer, { attributes: true, attributeFilter: ['class', 'style', 'data-snap'] });
         if (thumbBar) mo.observe(thumbBar, { attributes: true, attributeFilter: ['class'] });
+        if (hub) mo.observe(hub, { attributes: true, attributeFilter: ['class'] });
       }
       window.addEventListener('resize', push);
       window.__autodomForcePushInsets = () => {
@@ -68,11 +75,6 @@
     }
   }
 
-  /**
-   * Platform Bridge for AutoDOM Shell UI.
-   * Resolves Electron preload (`window.autodomShell`) or Android WebView host
-   * (`window.__autodomAndroidHost`) behind a single async contract.
-   */
   function createAndroidBridgeAdapter(host) {
     const pending = new Map();
     const listeners = new Set();
@@ -114,8 +116,10 @@
     }
 
     const reportInsets = (insets) => {
-      if (typeof host.updateViewportInsets === 'function') {
-        host.updateViewportInsets(insets.top, insets.bottom);
+      if (typeof host.updateViewportInsetsFull === 'function') {
+        host.updateViewportInsetsFull(insets.top, insets.bottom, Boolean(insets.overlayOpen));
+      } else if (typeof host.updateViewportInsets === 'function') {
+        host.updateViewportInsets(insets.top, insets.overlayOpen ? 9999 : insets.bottom);
       } else if (typeof host.updateChromeHeight === 'function') {
         host.updateChromeHeight(insets.top);
       }
@@ -131,9 +135,10 @@
         reportInsets(measureShellInsets());
         return state;
       },
-      newTab: (url) => invoke('shell:new-tab', url),
+      newTab: (url, opts) => invoke('shell:new-tab', { url: url || '', ...(opts || {}) }),
       closeTab: (tabId) => invoke('shell:close-tab', tabId),
       switchTab: (tabId) => invoke('shell:switch-tab', tabId),
+      reopenClosedTab: () => invoke('shell:reopen-closed-tab'),
       navigate: async (url) => {
         await invoke('shell:navigate', url);
         if (window.innerWidth < 768) {
@@ -143,13 +148,41 @@
       goBack: () => invoke('shell:go-back'),
       goForward: () => invoke('shell:go-forward'),
       reload: () => invoke('shell:reload'),
+      stopLoading: () => invoke('shell:stop-loading'),
       toggleDesktopMode: () => invoke('shell:toggle-desktop-mode'),
       setDesktopMode: (desktop) => invoke('shell:set-desktop-mode', Boolean(desktop)),
+      setImmersive: (immersive) => invoke('shell:set-immersive', Boolean(immersive)),
+      revealChrome: () => invoke('shell:reveal-chrome'),
       setDrawerOpen: (open, width, snap) => invoke('shell:set-drawer', { open, width, snap }),
       setLayoutInsets: (insets) => {
         reportInsets(insets);
         return Promise.resolve(true);
       },
+
+      findInPage: (query, opts) => invoke('browser:find-in-page', { query: query || '', ...(opts || {}) }),
+      stopFindInPage: () => invoke('browser:stop-find'),
+
+      listBookmarks: (opts) => invoke('browser:bookmarks-list', opts || {}),
+      listFolders: () => invoke('browser:bookmarks-folders'),
+      addBookmark: (bm) => invoke('browser:bookmarks-add', bm),
+      toggleBookmark: (bm) => invoke('browser:bookmarks-toggle', bm),
+      deleteBookmark: (id) => invoke('browser:bookmarks-delete', id),
+      pinPortal: (item) => invoke('browser:pin-portal', item),
+      unpinPortal: (url) => invoke('browser:unpin-portal', url),
+      listPinned: () => invoke('browser:pinned-list'),
+
+      searchHistory: (query) => invoke('browser:history-search', query || ''),
+      deleteHistoryEntry: (id) => invoke('browser:history-delete', id),
+      clearHistory: (range) => invoke('browser:history-clear', range || 'all'),
+
+      listDownloads: () => invoke('browser:downloads-list'),
+      openDownload: (id) => invoke('browser:downloads-open', id),
+      showDownloadInFolder: null,
+      deleteDownload: (id) => invoke('browser:downloads-delete', id),
+      clearDownloads: () => invoke('browser:downloads-clear'),
+
+      getShields: (url) => invoke('browser:shields-get', url || ''),
+      setShields: (url, patch) => invoke('browser:shields-set', { url: url || '', patch: patch || {} }),
 
       inspectPage: (opts) => invoke('autodom:inspect', opts),
       toggleXRay: (show) => invoke('autodom:toggle-xray', show),

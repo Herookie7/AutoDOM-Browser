@@ -1,0 +1,347 @@
+(function (root, factory) {
+  const storage =
+    typeof module === 'object' && module.exports
+      ? require('./storage-adapter')
+      : root.__AutoDomStorage;
+  const api = factory(storage);
+  if (typeof module === 'object' && module.exports) {
+    module.exports = api;
+  }
+  root.__AutoDomBrowserDataStore = api;
+})(typeof globalThis !== 'undefined' ? globalThis : window, function (storage) {
+  'use strict';
+
+  function normalizeUrl(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    try {
+      const u = new URL(str);
+      return u.href;
+    } catch {
+      return str;
+    }
+  }
+
+  function normalizeOrigin(raw) {
+    const str = String(raw || '').trim();
+    if (!str) return '';
+    try {
+      const u = new URL(str);
+      return u.origin === 'null' ? '' : u.origin;
+    } catch {
+      return '';
+    }
+  }
+
+  class BrowserDataStore {
+    constructor(filePathOrAdapter) {
+      this.adapter = storage.resolveAdapter(filePathOrAdapter, 'autodom_browser_data_v1');
+      this.bookmarks = new Map();
+      this.history = [];
+      this.pinned = new Map();
+      this.downloads = [];
+      this.defaultShields = {
+        shieldsEnabled: true,
+        blockAdsTrackers: true,
+        blockPopups: true,
+        isolateThirdParty: true,
+      };
+      this.originShields = {};
+      this.load();
+    }
+
+    load() {
+      const parsed = this.adapter.read();
+      if (!parsed || typeof parsed !== 'object') return;
+      if (Array.isArray(parsed.bookmarks)) {
+        for (const b of parsed.bookmarks) {
+          if (b && b.id && b.url) this.bookmarks.set(b.id, b);
+        }
+      }
+      if (Array.isArray(parsed.history)) {
+        this.history = parsed.history.filter((h) => h && h.url).slice(0, 500);
+      }
+      if (Array.isArray(parsed.pinned)) {
+        for (const p of parsed.pinned) {
+          if (p && p.url) this.pinned.set(p.url, p);
+        }
+      }
+      if (Array.isArray(parsed.downloads)) {
+        this.downloads = parsed.downloads.filter((d) => d && d.id).slice(0, 100);
+      }
+      if (parsed.defaultShields && typeof parsed.defaultShields === 'object') {
+        this.defaultShields = {
+          shieldsEnabled: parsed.defaultShields.shieldsEnabled !== false,
+          blockAdsTrackers: parsed.defaultShields.blockAdsTrackers !== false,
+          blockPopups: parsed.defaultShields.blockPopups !== false,
+          isolateThirdParty: parsed.defaultShields.isolateThirdParty !== false,
+        };
+      }
+      if (parsed.originShields && typeof parsed.originShields === 'object') {
+        this.originShields = { ...parsed.originShields };
+      }
+    }
+
+    save() {
+      this.adapter.write({
+        version: 1,
+        bookmarks: Array.from(this.bookmarks.values()),
+        history: this.history.slice(0, 500),
+        pinned: Array.from(this.pinned.values()),
+        downloads: this.downloads.slice(0, 100),
+        defaultShields: this.defaultShields,
+        originShields: this.originShields,
+      });
+    }
+
+    // Bookmarks
+    listFolders() {
+      const folders = new Set(['General', 'Portals']);
+      for (const b of this.bookmarks.values()) {
+        if (b.folder) folders.add(b.folder);
+      }
+      return Array.from(folders).sort();
+    }
+
+    listBookmarks({ folder = null, query = '' } = {}) {
+      const q = String(query || '').trim().toLowerCase();
+      return Array.from(this.bookmarks.values())
+        .filter((b) => {
+          if (folder && folder !== 'All' && b.folder !== folder) return false;
+          if (q) {
+            const hay = `${b.title || ''} ${b.url || ''} ${b.folder || ''}`.toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
+        .map((b) => ({ ...b }));
+    }
+
+    findBookmarkByUrl(rawUrl) {
+      const norm = normalizeUrl(rawUrl);
+      if (!norm) return null;
+      const found = Array.from(this.bookmarks.values()).find((b) => b.url === norm);
+      return found ? { ...found } : null;
+    }
+
+    addBookmark({ id, title = '', url, folder = 'General' }) {
+      const normUrl = normalizeUrl(url);
+      if (!normUrl) throw new Error('Valid bookmark URL is required');
+      let target = id ? this.bookmarks.get(id) : null;
+      if (!target) {
+        target = Array.from(this.bookmarks.values()).find((b) => b.url === normUrl);
+      }
+      const now = Date.now();
+      const record = {
+        id: target ? target.id : storage.generateId(),
+        url: normUrl,
+        title: String(title || '').trim() || normUrl,
+        folder: String(folder || 'General').trim() || 'General',
+        createdAt: target ? target.createdAt : now,
+        updatedAt: now,
+      };
+      this.bookmarks.set(record.id, record);
+      this.save();
+      return { ...record };
+    }
+
+    toggleBookmark({ title = '', url, folder = 'General' }) {
+      const existing = this.findBookmarkByUrl(url);
+      if (existing) {
+        this.deleteBookmark(existing.id);
+        return { bookmarked: false, item: null };
+      }
+      const item = this.addBookmark({ title, url, folder });
+      return { bookmarked: true, item };
+    }
+
+    deleteBookmark(id) {
+      const removed = this.bookmarks.delete(id);
+      if (removed) this.save();
+      return removed;
+    }
+
+    // History (strictly skips Private / Incognito visits)
+    recordVisit({ url, title = '', isPrivate = false }) {
+      if (isPrivate) return null;
+      const normUrl = normalizeUrl(url);
+      if (!normUrl || /^(about:|chrome:|javascript:|data:)/i.test(normUrl)) return null;
+      const cleanTitle = String(title || '').trim() || normUrl;
+      const now = Date.now();
+
+      // Deduplicate consecutive identical visit within 2 minutes
+      if (this.history.length > 0 && this.history[0].url === normUrl && now - this.history[0].visitedAt < 120000) {
+        this.history[0].title = cleanTitle;
+        this.history[0].visitedAt = now;
+        this.save();
+        return { ...this.history[0] };
+      }
+
+      const entry = {
+        id: storage.generateId(),
+        url: normUrl,
+        title: cleanTitle,
+        visitedAt: now,
+      };
+      this.history.unshift(entry);
+      if (this.history.length > 500) this.history = this.history.slice(0, 500);
+      this.save();
+      return { ...entry };
+    }
+
+    searchHistory(query = '', limit = 120) {
+      const q = String(query || '').trim().toLowerCase();
+      return this.history
+        .filter((h) => !q || `${h.title || ''} ${h.url || ''}`.toLowerCase().includes(q))
+        .slice(0, limit)
+        .map((h) => ({ ...h }));
+    }
+
+    deleteHistoryEntry(id) {
+      const prevLen = this.history.length;
+      this.history = this.history.filter((h) => h.id !== id);
+      const changed = this.history.length !== prevLen;
+      if (changed) this.save();
+      return changed;
+    }
+
+    clearHistory(range = 'all') {
+      const now = Date.now();
+      if (range === 'hour') {
+        const cutoff = now - 3600 * 1000;
+        this.history = this.history.filter((h) => h.visitedAt < cutoff);
+      } else if (range === 'day') {
+        const cutoff = now - 24 * 3600 * 1000;
+        this.history = this.history.filter((h) => h.visitedAt < cutoff);
+      } else {
+        this.history = [];
+      }
+      this.save();
+      return this.history.length;
+    }
+
+    // Pinned Portals
+    listPinned() {
+      return Array.from(this.pinned.values()).sort((a, b) => (a.addedAt || 0) - (b.addedAt || 0));
+    }
+
+    pinPortal({ title = '', url }) {
+      const norm = normalizeUrl(url);
+      if (!norm) throw new Error('Valid URL is required');
+      const item = {
+        url: norm,
+        title: String(title || '').trim() || norm,
+        addedAt: Date.now(),
+      };
+      this.pinned.set(norm, item);
+      this.save();
+      return { ...item };
+    }
+
+    unpinPortal(url) {
+      const norm = normalizeUrl(url);
+      const removed = this.pinned.delete(norm);
+      if (removed) this.save();
+      return removed;
+    }
+
+    // Downloads
+    addDownload({ id, filename = 'download', url = '', mimeType = '', totalBytes = 0, receivedBytes = 0, savePath = '', state = 'in_progress' }) {
+      const record = {
+        id: id || storage.generateId(),
+        filename: String(filename || 'download'),
+        url: String(url || ''),
+        mimeType: String(mimeType || ''),
+        totalBytes: Number(totalBytes) || 0,
+        receivedBytes: Number(receivedBytes) || 0,
+        savePath: String(savePath || ''),
+        state: String(state || 'in_progress'),
+        startedAt: Date.now(),
+        updatedAt: Date.now(),
+      };
+      this.downloads.unshift(record);
+      if (this.downloads.length > 100) this.downloads = this.downloads.slice(0, 100);
+      this.save();
+      return { ...record };
+    }
+
+    updateDownload(id, patch = {}) {
+      const target = this.downloads.find((d) => d.id === id);
+      if (!target) return null;
+      if (patch.filename !== undefined) target.filename = String(patch.filename);
+      if (patch.totalBytes !== undefined) target.totalBytes = Number(patch.totalBytes) || 0;
+      if (patch.receivedBytes !== undefined) target.receivedBytes = Number(patch.receivedBytes) || 0;
+      if (patch.savePath !== undefined) target.savePath = String(patch.savePath);
+      if (patch.state !== undefined) target.state = String(patch.state);
+      target.updatedAt = Date.now();
+      this.save();
+      return { ...target };
+    }
+
+    listDownloads() {
+      return this.downloads.map((d) => ({ ...d }));
+    }
+
+    deleteDownload(id) {
+      const prevLen = this.downloads.length;
+      this.downloads = this.downloads.filter((d) => d.id !== id);
+      if (this.downloads.length !== prevLen) {
+        this.save();
+        return true;
+      }
+      return false;
+    }
+
+    clearDownloads() {
+      this.downloads = [];
+      this.save();
+      return true;
+    }
+
+    // Shields / Privacy Settings
+    getDefaultShields() {
+      return { ...this.defaultShields };
+    }
+
+    updateDefaultShields(patch = {}) {
+      for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {
+        if (patch[k] !== undefined) this.defaultShields[k] = Boolean(patch[k]);
+      }
+      this.save();
+      return this.getDefaultShields();
+    }
+
+    getShieldsForOrigin(urlOrOrigin) {
+      const origin = normalizeOrigin(urlOrOrigin);
+      const override = origin && this.originShields[origin] ? this.originShields[origin] : {};
+      return {
+        origin,
+        shieldsEnabled: override.shieldsEnabled !== undefined ? override.shieldsEnabled : this.defaultShields.shieldsEnabled,
+        blockAdsTrackers: override.blockAdsTrackers !== undefined ? override.blockAdsTrackers : this.defaultShields.blockAdsTrackers,
+        blockPopups: override.blockPopups !== undefined ? override.blockPopups : this.defaultShields.blockPopups,
+        isolateThirdParty: override.isolateThirdParty !== undefined ? override.isolateThirdParty : this.defaultShields.isolateThirdParty,
+        hasOverride: Boolean(origin && this.originShields[origin]),
+      };
+    }
+
+    setShieldsForOrigin(urlOrOrigin, patch = {}) {
+      const origin = normalizeOrigin(urlOrOrigin);
+      if (!origin) return this.getDefaultShields();
+      const prev = this.originShields[origin] || {};
+      const next = { ...prev };
+      for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {
+        if (patch[k] !== undefined) next[k] = Boolean(patch[k]);
+      }
+      this.originShields[origin] = next;
+      this.save();
+      return this.getShieldsForOrigin(origin);
+    }
+  }
+
+  return {
+    BrowserDataStore,
+    normalizeUrl,
+    normalizeOrigin,
+  };
+});

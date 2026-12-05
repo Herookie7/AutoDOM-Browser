@@ -2,6 +2,7 @@ package com.autodom.browser
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.DownloadManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -9,15 +10,18 @@ import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -25,6 +29,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -39,6 +44,10 @@ class MainActivity : Activity() {
         var title: String = "Loading…",
         var isLoading: Boolean = true,
         var desktopMode: Boolean = false,
+        var isPrivate: Boolean = false,
+        var containerId: String = "default",
+        var blockedCount: Int = 0,
+        var blockedPopupsCount: Int = 0,
         var xrayVisible: Boolean = false,
         var lastInspection: JSONObject? = null,
         var activeJobId: String? = null,
@@ -63,6 +72,7 @@ class MainActivity : Activity() {
     private lateinit var jobStore: AndroidJobStore
     private lateinit var recipeStore: AndroidRecipeStore
     private lateinit var vaultStore: AndroidVaultStore
+    private lateinit var browserDataStore: AndroidBrowserDataStore
 
     private lateinit var distillerSource: String
     private lateinit var runtimeSource: String
@@ -76,11 +86,15 @@ class MainActivity : Activity() {
 
     private val tabs = LinkedHashMap<String, TabState>()
     private val tabOrder = mutableListOf<String>()
+    private val closedTabs = mutableListOf<JSONObject>()
     private var activeTabId: String? = null
     private var drawerOpen = false
     private var drawerSnap = "half"
-    private var chromeHeightDp = 96
-    private var bottomInsetDp = 56
+    private var chromeHeightDp = 50
+    private var bottomInsetDp = 50
+    private var immersiveMode = false
+    private var chromeAutoHidden = false
+    private var overlayOpen = false
     private var pendingSaveCredential: JSONObject? = null
 
     private val evalCallbacks = ConcurrentHashMap<Int, (Boolean, String, String) -> Unit>()
@@ -108,6 +122,7 @@ class MainActivity : Activity() {
         jobStore = AndroidJobStore(this)
         recipeStore = AndroidRecipeStore(this)
         vaultStore = AndroidVaultStore(this)
+        browserDataStore = AndroidBrowserDataStore(this)
         demoServer = LocalDemoServer().also { it.start() }
 
         rootContainer = FrameLayout(this).apply {
@@ -188,6 +203,21 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (immersiveMode || chromeAutoHidden) {
+            immersiveMode = false
+            chromeAutoHidden = false
+            activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
+            updateLayoutBounds()
+            emitStateUpdate()
+            return
+        }
+        if (overlayOpen) {
+            shellWebView.evaluateJavascript(
+                "document.getElementById('browser-hub')?.classList.add('hidden'); window.__autodomForcePushInsets && window.__autodomForcePushInsets();",
+                null
+            )
+            return
+        }
         if (drawerOpen) {
             drawerOpen = false
             updateLayoutBounds()
@@ -236,7 +266,35 @@ class MainActivity : Activity() {
         s.textZoom = 100
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         s.userAgentString = if (tab.desktopMode) desktopUa else mobileUa
+        val shields = browserDataStore.getShieldsForOrigin(tab.url)
+        val allowThirdParty = !tab.isPrivate &&
+            !(shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("isolateThirdParty", true))
+        CookieManager.getInstance().setAcceptThirdPartyCookies(tab.webView, allowThirdParty)
         tab.webView.setInitialScale(0)
+    }
+
+    private fun syncChromePillForTab(tab: TabState) {
+        val hudToken = tab.hudToken ?: UUID.randomUUID().toString().also { tab.hudToken = it }
+        val showAutoHidden = !immersiveMode && chromeAutoHidden && !drawerOpen && !overlayOpen
+        val js = """
+          (() => {
+            ${buildPageShimJs()}
+            if (!globalThis.__AutoDomOverlay) { $overlaySource }
+            globalThis.__autodomHudCallback = (action, payload) => {
+              return window.__autodomNativeBridge.hudAction(${JSONObject.quote(hudToken)}, action, payload);
+            };
+            if (globalThis.__AutoDomOverlay.attachScrollChromeWatcher) {
+              globalThis.__AutoDomOverlay.attachScrollChromeWatcher(document);
+            }
+            if (globalThis.__AutoDomOverlay.renderChromeControlPill) {
+              globalThis.__AutoDomOverlay.renderChromeControlPill(
+                { immersive: $immersiveMode, autoHidden: $showAutoHidden },
+                document
+              );
+            }
+          })();
+        """.trimIndent()
+        uiHandler.post { tab.webView.evaluateJavascript(js, null) }
     }
 
     private fun applyViewportMode(tab: TabState) {
@@ -278,10 +336,12 @@ class MainActivity : Activity() {
 
     private fun updateLayoutBounds() {
         val density = resources.displayMetrics.density
-        val topPx = Math.round(chromeHeightDp * density)
-        val bottomPx = Math.round(bottomInsetDp * density)
+        val hideChrome = (immersiveMode || chromeAutoHidden) && !drawerOpen && !overlayOpen
+        val topPx = if (hideChrome) 0 else Math.round(chromeHeightDp * density)
+        val bottomPx = if (hideChrome) 0 else Math.round(bottomInsetDp * density)
         val rootH = rootContainer.height
-        val hidePage = (drawerOpen && drawerSnap == "full") ||
+        val hidePage = overlayOpen ||
+            (drawerOpen && drawerSnap == "full") ||
             (rootH > 0 && (rootH - topPx - bottomPx) < Math.round(48 * density))
 
         val lp = FrameLayout.LayoutParams(
@@ -299,17 +359,65 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun createTab(initialUrl: String, makeActive: Boolean = true): TabState {
+    private fun createTab(
+        initialUrl: String,
+        makeActive: Boolean = true,
+        isPrivate: Boolean = false,
+        containerId: String = "default",
+        desktopModeOverride: Boolean? = null
+    ): TabState {
         val id = UUID.randomUUID().toString()
         val targetUrl = normalizeUrl(initialUrl)
 
         val wv = WebView(this).apply {
-            CookieManager.getInstance().setAcceptCookie(true)
-            CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+            CookieManager.getInstance().setAcceptCookie(!isPrivate)
             addJavascriptInterface(PageHostBridge(id), "__autodomPageBridge")
+            setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
+                val ordinal = if (numberOfMatches > 0) activeMatchOrdinal + 1 else 0
+                sendToShell(
+                    "browser:find-result",
+                    JSONObject().put("activeMatchOrdinal", ordinal).put("matches", numberOfMatches)
+                )
+            }
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
+                try {
+                    val filename = URLUtil.guessFileName(url, contentDisposition, mimetype)
+                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                    val req = DownloadManager.Request(Uri.parse(url)).apply {
+                        setMimeType(mimetype)
+                        addRequestHeader("User-Agent", userAgent)
+                        setTitle(filename)
+                        setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                        setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, filename)
+                    }
+                    dm.enqueue(req)
+                    browserDataStore.addDownload(
+                        JSONObject()
+                            .put("filename", filename)
+                            .put("url", url)
+                            .put("mimeType", mimetype ?: "")
+                            .put("totalBytes", contentLength.coerceAtLeast(0L))
+                            .put("receivedBytes", contentLength.coerceAtLeast(0L))
+                            .put("savePath", "${Environment.DIRECTORY_DOWNLOADS}/$filename")
+                            .put("state", "completed")
+                    )
+                    sendToShell("browser:downloads-updated", browserDataStore.listDownloads())
+                    sendToShell("autodom:toast", JSONObject().put("message", "Downloading $filename"))
+                } catch (_: Exception) {
+                    sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "Download could not start"))
+                }
+            }
         }
 
-        val tab = TabState(id = id, webView = wv, url = targetUrl, desktopMode = false)
+        val effContainer = if (isPrivate) "private-${id.take(6)}" else containerId.ifBlank { "default" }
+        val tab = TabState(
+            id = id,
+            webView = wv,
+            url = targetUrl,
+            desktopMode = desktopModeOverride ?: false,
+            isPrivate = isPrivate,
+            containerId = effContainer
+        )
         applyPageWebSettings(tab)
         tabs[id] = tab
         tabOrder.add(id)
@@ -321,10 +429,39 @@ class MainActivity : Activity() {
                     emitStateUpdate()
                 }
             }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: android.os.Message?
+            ): Boolean {
+                val shields = browserDataStore.getShieldsForOrigin(tab.url)
+                if (shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("blockPopups", true) && !isUserGesture) {
+                    tab.blockedPopupsCount += 1
+                    emitStateUpdate()
+                    sendToShell("autodom:toast", JSONObject().put("message", "Shields blocked a pop-up"))
+                    return false
+                }
+                return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
+            }
         }
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+
+            override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+                val reqUrl = request?.url?.toString() ?: return null
+                val shields = browserDataStore.getShieldsForOrigin(tab.url)
+                if (AndroidBrowserDataStore.shouldBlockRequest(reqUrl, tab.url, shields)) {
+                    uiHandler.post {
+                        tab.blockedCount += 1
+                        emitStateUpdate()
+                    }
+                    return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
+                }
+                return null
+            }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
                 tab.isLoading = true
@@ -332,6 +469,8 @@ class MainActivity : Activity() {
                 tab.navigatedDuringRun = true
                 tab.xrayVisible = false
                 tab.lastInspection = null
+                tab.blockedCount = 0
+                tab.blockedPopupsCount = 0
                 tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
                 tab.resumeRunnable = null
                 emitStateUpdate()
@@ -347,7 +486,10 @@ class MainActivity : Activity() {
                 if (url != null) tab.url = url
                 tab.title = view?.title?.takeIf { it.isNotBlank() } ?: tab.url
                 if (tab.executingJob) tab.reloadedDuringRun = true
+                browserDataStore.recordVisit(tab.url, tab.title, tab.isPrivate)
+                applyPageWebSettings(tab)
                 applyViewportMode(tab)
+                syncChromePillForTab(tab)
                 emitStateUpdate()
 
                 setupAutofillForTab(tab)
@@ -394,6 +536,17 @@ class MainActivity : Activity() {
 
     private fun closeTab(tabId: String) {
         val tab = tabs[tabId] ?: return
+        if (!tab.isPrivate && tab.url.isNotBlank() && !tab.url.startsWith("about:")) {
+            closedTabs.add(
+                0,
+                JSONObject()
+                    .put("url", tab.url)
+                    .put("title", tab.title)
+                    .put("desktopMode", tab.desktopMode)
+                    .put("containerId", tab.containerId)
+            )
+            while (closedTabs.size > 15) closedTabs.removeAt(closedTabs.lastIndex)
+        }
         emergencyStop(tabId)
         pageContainer.removeView(tab.webView)
         tab.webView.destroy()
@@ -405,6 +558,7 @@ class MainActivity : Activity() {
         } else if (activeTabId == tabId) {
             activeTabId = tabOrder.last()
             updateLayoutBounds()
+            tabs[activeTabId]?.let { syncChromePillForTab(it) }
         }
         emitStateUpdate()
     }
@@ -412,7 +566,9 @@ class MainActivity : Activity() {
     private fun switchTab(tabId: String) {
         if (!tabs.containsKey(tabId)) return
         activeTabId = tabId
+        chromeAutoHidden = false
         updateLayoutBounds()
+        tabs[activeTabId]?.let { syncChromePillForTab(it) }
         emitStateUpdate()
     }
 
@@ -489,9 +645,11 @@ class MainActivity : Activity() {
           globalThis.__autodomHudCallback = (action, payload) => {
             return window.__autodomNativeBridge.hudAction(${JSONObject.quote(hudToken)}, action, payload);
           };
-          globalThis.__AutoDomAutofill.attachLoginCapture(document, (captured) => {
-            window.__autodomNativeBridge.loginCapture(${JSONObject.quote(loginToken)}, captured);
-          });
+          if (${!tab.isPrivate}) {
+            globalThis.__AutoDomAutofill.attachLoginCapture(document, (captured) => {
+              window.__autodomNativeBridge.loginCapture(${JSONObject.quote(loginToken)}, captured);
+            });
+          }
           return globalThis.__AutoDomAutofill.detectLoginForms(document).length > 0;
         """.trimIndent()
 
@@ -863,6 +1021,8 @@ class MainActivity : Activity() {
                 put("url", t.url)
                 put("isLoading", t.isLoading)
                 put("desktopMode", t.desktopMode)
+                put("isPrivate", t.isPrivate)
+                put("containerId", t.containerId)
                 put("canGoBack", t.webView.canGoBack())
                 put("canGoForward", t.webView.canGoForward())
                 put("hasActiveJob", activeJob?.optBoolean("active", false) == true)
@@ -872,12 +1032,17 @@ class MainActivity : Activity() {
         val currentJob = activeTab?.activeJobId?.let { jobStore.getJob(it) }
             ?: activeTab?.let { jobStore.findLatestJobForScope(it.url) }
         val siteCredsCount = activeTab?.let { vaultStore.listCredentials(it.url).length() } ?: 0
+        val activeShields = activeTab?.let { browserDataStore.getShieldsForOrigin(it.url) }
+        val isBookmarked = activeTab?.let { browserDataStore.findBookmarkByUrl(it.url) != null } ?: false
 
         return JSONObject().apply {
             put("homeUrl", demoServer.baseUrl)
             put("drawerOpen", drawerOpen)
             put("drawerWidth", 450)
             put("drawerSnap", drawerSnap)
+            put("immersiveMode", immersiveMode)
+            put("chromeAutoHidden", chromeAutoHidden)
+            put("closedTabsCount", closedTabs.size)
             put("activeTabId", activeTabId)
             put("tabs", tabsArr)
             if (activeTab != null) {
@@ -887,9 +1052,15 @@ class MainActivity : Activity() {
                     put("title", activeTab.title)
                     put("isLoading", activeTab.isLoading)
                     put("desktopMode", activeTab.desktopMode)
+                    put("isPrivate", activeTab.isPrivate)
+                    put("containerId", activeTab.containerId)
                     put("xrayVisible", activeTab.xrayVisible)
                     put("lastInspection", activeTab.lastInspection ?: JSONObject.NULL)
                     put("siteCredentialsCount", siteCredsCount)
+                    put("blockedCount", activeTab.blockedCount)
+                    put("blockedPopupsCount", activeTab.blockedPopupsCount)
+                    put("shieldsEnabled", activeShields?.optBoolean("shieldsEnabled", true) ?: true)
+                    put("isBookmarked", isBookmarked)
                 })
             }
             put("activeJob", currentJob ?: JSONObject.NULL)
@@ -947,13 +1118,22 @@ class MainActivity : Activity() {
 
         @JavascriptInterface
         fun updateViewportInsets(topCss: Int, bottomCss: Int) {
+            updateViewportInsetsFull(topCss, bottomCss, false)
+        }
+
+        @JavascriptInterface
+        fun updateViewportInsetsFull(topCss: Int, bottomCss: Int, isOverlay: Boolean) {
             var changed = false
-            if (topCss in 40..360 && topCss != chromeHeightDp) {
+            if (topCss in 0..360 && topCss != chromeHeightDp) {
                 chromeHeightDp = topCss
                 changed = true
             }
             if (bottomCss in 0..1600 && bottomCss != bottomInsetDp) {
                 bottomInsetDp = bottomCss
+                changed = true
+            }
+            if (isOverlay != overlayOpen) {
+                overlayOpen = isOverlay
                 changed = true
             }
             if (changed) uiHandler.post { updateLayoutBounds() }
@@ -967,9 +1147,36 @@ class MainActivity : Activity() {
                     when (method) {
                         "shell:get-state" -> resolveShellRequest(reqId, null, getShellState().toString())
                         "shell:new-tab" -> {
-                            val url = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: demoServer.baseUrl
-                            val tab = createTab(url, makeActive = true)
+                            var url = demoServer.baseUrl
+                            var isPrivate = false
+                            var containerId = "default"
+                            if (!payload.isNullOrBlank()) {
+                                val parsed = try { JSONObject(payload) } catch (_: Exception) { null }
+                                if (parsed != null) {
+                                    url = parsed.optString("url").ifBlank { demoServer.baseUrl }
+                                    isPrivate = parsed.optBoolean("isPrivate", false)
+                                    containerId = parsed.optString("containerId", "default")
+                                } else {
+                                    url = JSONObject("{\"v\":$payload}").optString("v").ifBlank { demoServer.baseUrl }
+                                }
+                            }
+                            val tab = createTab(url, makeActive = true, isPrivate = isPrivate, containerId = containerId)
                             resolveShellRequest(reqId, null, JSONObject.quote(tab.id))
+                        }
+                        "shell:reopen-closed-tab" -> {
+                            if (closedTabs.isEmpty()) {
+                                resolveShellRequest(reqId, null, "null")
+                            } else {
+                                val prev = closedTabs.removeAt(0)
+                                val tab = createTab(
+                                    prev.optString("url", demoServer.baseUrl),
+                                    makeActive = true,
+                                    isPrivate = false,
+                                    containerId = prev.optString("containerId", "default"),
+                                    desktopModeOverride = prev.optBoolean("desktopMode", false)
+                                )
+                                resolveShellRequest(reqId, null, JSONObject.quote(tab.id))
+                            }
                         }
                         "shell:close-tab" -> {
                             val tabId = JSONObject("{\"v\":$payload}").optString("v")
@@ -983,6 +1190,7 @@ class MainActivity : Activity() {
                         }
                         "shell:navigate" -> {
                             val raw = JSONObject("{\"v\":$payload}").optString("v")
+                            chromeAutoHidden = false
                             val tab = activeTabId?.let { tabs[it] }
                             tab?.webView?.loadUrl(normalizeUrl(raw))
                             resolveShellRequest(reqId, null, "true")
@@ -997,6 +1205,26 @@ class MainActivity : Activity() {
                         }
                         "shell:reload" -> {
                             activeTabId?.let { tabs[it]?.webView?.reload() }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:stop-loading" -> {
+                            activeTabId?.let { tabs[it]?.webView?.stopLoading() }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "shell:set-immersive" -> {
+                            immersiveMode = JSONObject("{\"v\":${payload ?: "false"}}").optBoolean("v", false)
+                            chromeAutoHidden = false
+                            activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
+                            updateLayoutBounds()
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, immersiveMode.toString())
+                        }
+                        "shell:reveal-chrome" -> {
+                            chromeAutoHidden = false
+                            immersiveMode = false
+                            activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
+                            updateLayoutBounds()
+                            emitStateUpdate()
                             resolveShellRequest(reqId, null, "true")
                         }
                         "shell:toggle-desktop-mode" -> {
@@ -1031,10 +1259,15 @@ class MainActivity : Activity() {
                         "shell:set-drawer" -> {
                             val obj = JSONObject(payload ?: "{}")
                             if (obj.has("open")) drawerOpen = obj.optBoolean("open")
+                            if (drawerOpen) {
+                                chromeAutoHidden = false
+                                immersiveMode = false
+                            }
                             if (obj.has("snap")) {
                                 val nextSnap = obj.optString("snap", drawerSnap)
                                 if (nextSnap in listOf("peek", "half", "full")) drawerSnap = nextSnap
                             }
+                            activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
                             updateLayoutBounds()
                             emitStateUpdate()
                             resolveShellRequest(
@@ -1293,6 +1526,92 @@ class MainActivity : Activity() {
                             emitStateUpdate()
                             resolveShellRequest(reqId, null, "true")
                         }
+                        "browser:find-in-page" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val query = obj.optString("query", "")
+                            val findNext = obj.optBoolean("findNext", false)
+                            val forward = obj.optBoolean("forward", true)
+                            val tab = activeTabId?.let { tabs[it] }
+                            if (tab == null || query.isEmpty()) {
+                                tab?.webView?.clearMatches()
+                            } else if (findNext) {
+                                tab.webView.findNext(forward)
+                            } else {
+                                tab.webView.findAllAsync(query)
+                            }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:stop-find" -> {
+                            activeTabId?.let { tabs[it]?.webView?.clearMatches() }
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:bookmarks-list" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            resolveShellRequest(
+                                reqId,
+                                null,
+                                browserDataStore.listBookmarks(obj.optString("folder"), obj.optString("query")).toString()
+                            )
+                        }
+                        "browser:bookmarks-folders" -> resolveShellRequest(reqId, null, browserDataStore.listFolders().toString())
+                        "browser:bookmarks-add" -> {
+                            val saved = browserDataStore.addBookmark(JSONObject(payload ?: "{}"))
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, saved.toString())
+                        }
+                        "browser:bookmarks-toggle" -> {
+                            val res = browserDataStore.toggleBookmark(JSONObject(payload ?: "{}"))
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, res.toString())
+                        }
+                        "browser:bookmarks-delete" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            val ok = browserDataStore.deleteBookmark(id)
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, ok.toString())
+                        }
+                        "browser:pin-portal" -> resolveShellRequest(reqId, null, browserDataStore.pinPortal(JSONObject(payload ?: "{}")).toString())
+                        "browser:unpin-portal" -> {
+                            val url = JSONObject("{\"v\":$payload}").optString("v")
+                            resolveShellRequest(reqId, null, browserDataStore.unpinPortal(url).toString())
+                        }
+                        "browser:pinned-list" -> resolveShellRequest(reqId, null, browserDataStore.listPinned().toString())
+                        "browser:history-search" -> {
+                            val q = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: ""
+                            resolveShellRequest(reqId, null, browserDataStore.searchHistory(q).toString())
+                        }
+                        "browser:history-delete" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            resolveShellRequest(reqId, null, browserDataStore.deleteHistoryEntry(id).toString())
+                        }
+                        "browser:history-clear" -> {
+                            val range = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: "all"
+                            browserDataStore.clearHistory(range)
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:downloads-list" -> resolveShellRequest(reqId, null, browserDataStore.listDownloads().toString())
+                        "browser:downloads-open" -> {
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:downloads-delete" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            resolveShellRequest(reqId, null, browserDataStore.deleteDownload(id).toString())
+                        }
+                        "browser:downloads-clear" -> {
+                            browserDataStore.clearDownloads()
+                            resolveShellRequest(reqId, null, "true")
+                        }
+                        "browser:shields-get" -> {
+                            val url = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: activeTabId?.let { tabs[it]?.url }
+                            resolveShellRequest(reqId, null, browserDataStore.getShieldsForOrigin(url).toString())
+                        }
+                        "browser:shields-set" -> {
+                            val obj = JSONObject(payload ?: "{}")
+                            val next = browserDataStore.setShieldsForOrigin(obj.optString("url"), obj.optJSONObject("patch") ?: JSONObject())
+                            activeTabId?.let { tabs[it] }?.let { applyPageWebSettings(it) }
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, next.toString())
+                        }
                         else -> resolveShellRequest(reqId, null, "null")
                     }
                 } catch (e: Exception) {
@@ -1313,7 +1632,7 @@ class MainActivity : Activity() {
         fun loginCapture(token: String, payloadJson: String) {
             uiHandler.post {
                 val tab = tabs[tabId] ?: return@post
-                if (tab.loginToken != token) return@post
+                if (tab.isPrivate || tab.loginToken != token) return@post
                 if (!vaultStore.getSettings().optBoolean("offerSave", true)) return@post
                 val payload = try { JSONObject(payloadJson) } catch (_: Exception) { return@post }
                 val password = payload.optString("password", "")
@@ -1436,6 +1755,24 @@ class MainActivity : Activity() {
                             cm.setPrimaryClip(ClipData.newPlainText("AutoDOM", txt))
                             sendToShell("autodom:toast", JSONObject().put("message", "Copied selector"))
                         }
+                    }
+                    "scrollChrome" -> {
+                        if (!immersiveMode && !drawerOpen && !overlayOpen) {
+                            val nextHidden = payload.optBoolean("hidden", false)
+                            if (nextHidden != chromeAutoHidden) {
+                                chromeAutoHidden = nextHidden
+                                syncChromePillForTab(tab)
+                                updateLayoutBounds()
+                                emitStateUpdate()
+                            }
+                        }
+                    }
+                    "exitImmersive", "revealChrome" -> {
+                        immersiveMode = false
+                        chromeAutoHidden = false
+                        syncChromePillForTab(tab)
+                        updateLayoutBounds()
+                        emitStateUpdate()
                     }
                     "pauseJob" -> {
                         val jobId = tab.activeJobId ?: return@post

@@ -4,18 +4,47 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('autodomShell', {
   getState: () => ipcRenderer.invoke('shell:get-state'),
-  newTab: (url) => ipcRenderer.invoke('shell:new-tab', url),
+  newTab: (url, opts) => ipcRenderer.invoke('shell:new-tab', url, opts),
   closeTab: (tabId) => ipcRenderer.invoke('shell:close-tab', tabId),
   switchTab: (tabId) => ipcRenderer.invoke('shell:switch-tab', tabId),
+  reopenClosedTab: () => ipcRenderer.invoke('shell:reopen-closed-tab'),
   navigate: (url) => ipcRenderer.invoke('shell:navigate', url),
   goBack: () => ipcRenderer.invoke('shell:go-back'),
   goForward: () => ipcRenderer.invoke('shell:go-forward'),
   reload: () => ipcRenderer.invoke('shell:reload'),
+  stopLoading: () => ipcRenderer.invoke('shell:stop-loading'),
   setDrawerOpen: (open, width, snap) => ipcRenderer.invoke('shell:set-drawer', { open, width, snap }),
   setChromeHeight: (height) => ipcRenderer.invoke('shell:set-chrome-height', height),
   setLayoutInsets: (insets) => ipcRenderer.invoke('shell:set-layout-insets', insets),
   toggleDesktopMode: () => ipcRenderer.invoke('shell:toggle-desktop-mode'),
   setDesktopMode: (desktop) => ipcRenderer.invoke('shell:set-desktop-mode', desktop),
+  setImmersive: (immersive) => ipcRenderer.invoke('shell:set-immersive', immersive),
+  revealChrome: () => ipcRenderer.invoke('shell:reveal-chrome'),
+
+  findInPage: (query, opts) => ipcRenderer.invoke('browser:find-in-page', query, opts),
+  stopFindInPage: () => ipcRenderer.invoke('browser:stop-find'),
+
+  listBookmarks: (opts) => ipcRenderer.invoke('browser:bookmarks-list', opts),
+  listFolders: () => ipcRenderer.invoke('browser:bookmarks-folders'),
+  addBookmark: (bm) => ipcRenderer.invoke('browser:bookmarks-add', bm),
+  toggleBookmark: (bm) => ipcRenderer.invoke('browser:bookmarks-toggle', bm),
+  deleteBookmark: (id) => ipcRenderer.invoke('browser:bookmarks-delete', id),
+  pinPortal: (item) => ipcRenderer.invoke('browser:pin-portal', item),
+  unpinPortal: (url) => ipcRenderer.invoke('browser:unpin-portal', url),
+  listPinned: () => ipcRenderer.invoke('browser:pinned-list'),
+
+  searchHistory: (query) => ipcRenderer.invoke('browser:history-search', query),
+  deleteHistoryEntry: (id) => ipcRenderer.invoke('browser:history-delete', id),
+  clearHistory: (range) => ipcRenderer.invoke('browser:history-clear', range),
+
+  listDownloads: () => ipcRenderer.invoke('browser:downloads-list'),
+  openDownload: (id) => ipcRenderer.invoke('browser:downloads-open', id),
+  showDownloadInFolder: (id) => ipcRenderer.invoke('browser:downloads-folder', id),
+  deleteDownload: (id) => ipcRenderer.invoke('browser:downloads-delete', id),
+  clearDownloads: () => ipcRenderer.invoke('browser:downloads-clear'),
+
+  getShields: (url) => ipcRenderer.invoke('browser:shields-get', url),
+  setShields: (url, patch) => ipcRenderer.invoke('browser:shields-set', url, patch),
 
   inspectPage: (opts) => ipcRenderer.invoke('autodom:inspect', opts),
   toggleXRay: (show) => ipcRenderer.invoke('autodom:toggle-xray', show),
@@ -55,6 +84,8 @@ contextBridge.exposeInMainWorld('autodomShell', {
       'autodom:job-updated',
       'autodom:xray-selected',
       'autodom:toast',
+      'browser:find-result',
+      'browser:downloads-updated',
     ];
     const listeners = channels.map((ch) => {
       const fn = (_evt, data) => callback(ch, data);

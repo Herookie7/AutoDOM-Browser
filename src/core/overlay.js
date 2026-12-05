@@ -340,6 +340,48 @@
             right: 12px;
           }
         }
+        .immersive-pill {
+          position: fixed;
+          right: 12px;
+          top: calc(10px + env(safe-area-inset-top, 0px));
+          width: 40px;
+          height: 40px;
+          max-width: 44px;
+          max-height: 44px;
+          border-radius: 999px;
+          border: 1px solid rgba(255, 255, 255, 0.24);
+          background: rgba(24, 24, 27, 0.86);
+          color: #ffffff;
+          box-shadow: 0 4px 16px rgba(15, 23, 42, 0.28);
+          pointer-events: auto;
+          cursor: pointer;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 15px;
+          font-weight: 700;
+          padding: 0;
+        }
+        .immersive-pill:hover { background: #18181b; }
+        .chrome-reveal-strip {
+          position: fixed;
+          top: 0;
+          left: 20%;
+          right: 20%;
+          height: 16px;
+          pointer-events: auto;
+          cursor: pointer;
+          display: flex;
+          align-items: flex-start;
+          justify-content: center;
+          padding-top: 3px;
+        }
+        .chrome-reveal-bar {
+          width: 44px;
+          height: 4px;
+          border-radius: 999px;
+          background: rgba(79, 70, 229, 0.52);
+        }
       `;
       const xrayLayer = doc.createElement('div');
       xrayLayer.className = 'layer';
@@ -359,7 +401,10 @@
       const autofillLayer = doc.createElement('div');
       autofillLayer.id = 'autofill-layer';
 
-      shadow.append(style, xrayLayer, dryRunLayer, autofillLayer, hudLayer, xrayPillLayer);
+      const immersiveLayer = doc.createElement('div');
+      immersiveLayer.id = 'immersive-layer';
+
+      shadow.append(style, xrayLayer, dryRunLayer, autofillLayer, hudLayer, xrayPillLayer, immersiveLayer);
 
       const win = doc.defaultView;
       if (win && win.visualViewport && !win.__autodomKbBound) {
@@ -937,6 +982,119 @@
     layer.appendChild(bar);
   }
 
+  function renderChromeControlPill({ immersive = false, autoHidden = false } = {}, doc = document) {
+    if (!immersive && !autoHidden) {
+      clearLayer('immersive-layer', doc);
+      return;
+    }
+    const shadow = ensureHost(doc);
+    const layer = shadow.getElementById('immersive-layer');
+    if (!layer) return;
+    layer.innerHTML = '';
+
+    if (immersive) {
+      const exitBtn = doc.createElement('button');
+      exitBtn.id = 'immersive-exit-btn';
+      exitBtn.type = 'button';
+      exitBtn.className = 'immersive-pill';
+      exitBtn.title = 'Exit Fullscreen Mode';
+      exitBtn.setAttribute('aria-label', 'Exit Fullscreen Mode');
+      exitBtn.textContent = '↙';
+      exitBtn.onclick = () => {
+        if (typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('exitImmersive', {});
+        }
+      };
+      layer.appendChild(exitBtn);
+      return;
+    }
+
+    if (autoHidden) {
+      const strip = doc.createElement('div');
+      strip.id = 'chrome-reveal-strip';
+      strip.className = 'chrome-reveal-strip';
+      strip.title = 'Tap to show toolbar';
+      const bar = doc.createElement('div');
+      bar.className = 'chrome-reveal-bar';
+      strip.appendChild(bar);
+      strip.onclick = () => {
+        if (typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('revealChrome', {});
+        }
+      };
+
+      const peekBtn = doc.createElement('button');
+      peekBtn.id = 'chrome-peek-btn';
+      peekBtn.type = 'button';
+      peekBtn.className = 'immersive-pill';
+      peekBtn.title = 'Show Toolbar';
+      peekBtn.setAttribute('aria-label', 'Show Toolbar');
+      peekBtn.textContent = '⌄';
+      peekBtn.onclick = () => {
+        if (typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('revealChrome', {});
+        }
+      };
+      layer.append(strip, peekBtn);
+    }
+  }
+
+  function attachScrollChromeWatcher(doc = document) {
+    if (!doc || doc.__autodomScrollWatchAttached) return doc?.__autodomScrollWatchCleanup || (() => {});
+    const win = doc.defaultView;
+    if (!win) return () => {};
+    doc.__autodomScrollWatchAttached = true;
+
+    let lastY = win.scrollY || 0;
+    let accumDown = 0;
+    let accumUp = 0;
+    let lastEmittedHidden = null;
+
+    const getScrollPos = (target) => {
+      if (target && target !== doc && target !== doc.documentElement && target !== doc.body && typeof target.scrollTop === 'number') {
+        return target.scrollTop;
+      }
+      return win.scrollY || (doc.documentElement && doc.documentElement.scrollTop) || 0;
+    };
+
+    const onScroll = (e) => {
+      const y = getScrollPos(e && e.target);
+      const dy = y - lastY;
+      lastY = y;
+      if (Math.abs(dy) < 2) return;
+
+      if (dy > 0) {
+        accumDown += dy;
+        accumUp = 0;
+        if (y > 64 && accumDown > 42 && lastEmittedHidden !== true) {
+          lastEmittedHidden = true;
+          accumDown = 0;
+          if (typeof globalThis.__autodomHudCallback === 'function') {
+            globalThis.__autodomHudCallback('scrollChrome', { hidden: true, scrollY: y });
+          }
+        }
+      } else {
+        accumUp += -dy;
+        accumDown = 0;
+        if ((accumUp > 24 || y <= 12) && lastEmittedHidden !== false) {
+          lastEmittedHidden = false;
+          accumUp = 0;
+          if (typeof globalThis.__autodomHudCallback === 'function') {
+            globalThis.__autodomHudCallback('scrollChrome', { hidden: false, scrollY: y });
+          }
+        }
+      }
+    };
+
+    win.addEventListener('scroll', onScroll, true);
+    const cleanup = () => {
+      win.removeEventListener('scroll', onScroll, true);
+      doc.__autodomScrollWatchAttached = false;
+    };
+    doc.__autodomScrollWatchCleanup = cleanup;
+    return cleanup;
+  }
+
   return {
     HOST_ID,
     ensureHost,
@@ -945,6 +1103,8 @@
     renderDryRun,
     renderHud,
     renderAutofillPrompt,
+    renderChromeControlPill,
+    attachScrollChromeWatcher,
     flashElement,
   };
 });

@@ -12,6 +12,7 @@ const {
   dialog,
   session,
   safeStorage,
+  shell,
 } = require('electron');
 
 if (process.env.AUTODOM_DATA_DIR) {
@@ -23,6 +24,8 @@ const { getDemoPreset: buildDemoPreset } = require('../core/presets');
 const { JobStore } = require('../core/job-store');
 const { RecipeStore } = require('../core/recipe-store');
 const { VaultStore } = require('../core/vault-store');
+const { BrowserDataStore } = require('../core/browser-data-store');
+const { shouldBlockRequest, isThirdPartyRequest } = require('../core/content-blocker');
 const { startDemoServer } = require('./demo-server');
 
 const DISTILLER_SOURCE = fs.readFileSync(path.join(__dirname, '../core/distiller.js'), 'utf8');
@@ -38,15 +41,21 @@ let DESKTOP_UA =
 
 let chromeHeight = 86;
 let bottomInset = 0;
+let overlayOpen = false;
+let immersiveMode = false;
+let chromeAutoHidden = false;
 
 let mainWindow = null;
 let demoServer = null;
 let jobStore = null;
 let recipeStore = null;
 let vaultStore = null;
+let browserDataStore = null;
 
 const tabs = new Map();
 let tabOrder = [];
+let closedTabs = [];
+const configuredSessions = new Set();
 let activeTabId = null;
 let drawerOpen = true;
 let drawerWidth = 450;
@@ -85,6 +94,8 @@ function getShellState() {
       url: t.url || '',
       isLoading: t.isLoading,
       desktopMode: t.desktopMode,
+      isPrivate: Boolean(t.isPrivate),
+      containerId: t.containerId || 'default',
       canGoBack: t.view.webContents.navigationHistory.canGoBack(),
       canGoForward: t.view.webContents.navigationHistory.canGoForward(),
       hasActiveJob: Boolean(t.activeJobId && jobStore.getJob(t.activeJobId)?.active),
@@ -95,12 +106,17 @@ function getShellState() {
     !currentJob && activeTab ? jobStore.findLatestJobForScope(activeTab.url) : null;
 
   const siteCreds = activeTab && vaultStore ? vaultStore.findForOrigin(activeTab.url) : [];
+  const activeShields = activeTab && browserDataStore ? browserDataStore.getShieldsForOrigin(activeTab.url) : { shieldsEnabled: true };
+  const isBookmarked = Boolean(activeTab && browserDataStore && browserDataStore.findBookmarkByUrl(activeTab.url));
 
   return {
     homeUrl: demoServer ? demoServer.baseUrl : '',
     drawerOpen,
     drawerWidth,
     drawerSnap,
+    immersiveMode,
+    chromeAutoHidden,
+    closedTabsCount: closedTabs.length,
     activeTabId,
     tabs: tabSummaries,
     activeTab: activeTab
@@ -110,9 +126,15 @@ function getShellState() {
           title: activeTab.title,
           isLoading: activeTab.isLoading,
           desktopMode: activeTab.desktopMode,
+          isPrivate: Boolean(activeTab.isPrivate),
+          containerId: activeTab.containerId || 'default',
           xrayVisible: activeTab.xrayVisible,
           lastInspection: activeTab.lastInspection,
           siteCredentialsCount: siteCreds.length,
+          blockedCount: activeTab.blockedCount || 0,
+          blockedPopupsCount: activeTab.blockedPopupsCount || 0,
+          shieldsEnabled: activeShields.shieldsEnabled !== false,
+          isBookmarked,
         }
       : null,
     activeJob: currentJob || fallbackJob,
@@ -134,18 +156,20 @@ function layoutActiveTab() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   const [width, height] = mainWindow.getContentSize();
   const isMobile = width < 768;
+  const hideChromeBars = (immersiveMode || (isMobile && chromeAutoHidden)) && !drawerOpen && !overlayOpen;
+  const effectiveTop = hideChromeBars ? 0 : chromeHeight;
+  const effectiveBottom = hideChromeBars ? 0 : (isMobile ? bottomInset : 0);
   const rightMargin = !isMobile && drawerOpen ? drawerWidth : 0;
-  const bottomMargin = isMobile ? bottomInset : 0;
   const bounds = {
     x: 0,
-    y: chromeHeight,
+    y: effectiveTop,
     width: Math.max(120, width - rightMargin),
-    height: Math.max(0, height - chromeHeight - bottomMargin),
+    height: Math.max(0, height - effectiveTop - effectiveBottom),
   };
 
   for (const tab of tabs.values()) {
     if (tab.id === activeTabId) {
-      if (bounds.height < 24) {
+      if (overlayOpen || bounds.height < 24) {
         tab.view.setVisible(false);
       } else {
         tab.view.setVisible(true);
@@ -155,6 +179,144 @@ function layoutActiveTab() {
       tab.view.setVisible(false);
     }
   }
+}
+
+async function syncChromePillForTab(tab) {
+  if (!tab || tab.view.webContents.isDestroyed()) return;
+  const wc = tab.view.webContents;
+  const hudToken = tab.hudToken || crypto.randomUUID();
+  tab.hudToken = hudToken;
+  const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+  const showAutoHiddenPill = !immersiveMode && winWidth < 768 && chromeAutoHidden && !drawerOpen && !overlayOpen;
+  try {
+    await wc.executeJavaScript(`
+      (() => {
+        if (!globalThis.__AutoDomOverlay) { ${OVERLAY_SOURCE} }
+        globalThis.__autodomHudCallback = (action, payload) => {
+          if (window.__autodomNativeBridge) {
+            return window.__autodomNativeBridge.hudAction(${JSON.stringify(hudToken)}, action, payload);
+          }
+        };
+        if (globalThis.__AutoDomOverlay.attachScrollChromeWatcher) {
+          globalThis.__AutoDomOverlay.attachScrollChromeWatcher(document);
+        }
+        if (globalThis.__AutoDomOverlay.renderChromeControlPill) {
+          globalThis.__AutoDomOverlay.renderChromeControlPill(
+            { immersive: ${JSON.stringify(immersiveMode)}, autoHidden: ${JSON.stringify(showAutoHiddenPill)} },
+            document
+          );
+        }
+      })();
+    `);
+  } catch {
+    // ignore mid-navigation
+  }
+}
+
+function findTabByWebContentsId(webContentsId) {
+  for (const tab of tabs.values()) {
+    if (!tab.view.webContents.isDestroyed() && tab.view.webContents.id === webContentsId) {
+      return tab;
+    }
+  }
+  return null;
+}
+
+function configureSession(partitionName) {
+  if (configuredSessions.has(partitionName)) return;
+  configuredSessions.add(partitionName);
+
+  const sess = session.fromPartition(partitionName);
+  if (DESKTOP_UA) sess.setUserAgent(DESKTOP_UA);
+
+  sess.webRequest.onBeforeRequest((details, callback) => {
+    const tab = details.webContentsId ? findTabByWebContentsId(details.webContentsId) : null;
+    const firstParty = tab ? tab.url : details.referrer || '';
+    const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(firstParty) : null;
+    const check = shouldBlockRequest(details.url, firstParty, shields, details.resourceType);
+    if (check.blocked) {
+      if (tab) {
+        tab.blockedCount = (tab.blockedCount || 0) + 1;
+        emitStateUpdate();
+      }
+      callback({ cancel: true });
+      return;
+    }
+    callback({});
+  });
+
+  sess.webRequest.onBeforeSendHeaders((details, callback) => {
+    const tab = details.webContentsId ? findTabByWebContentsId(details.webContentsId) : null;
+    const firstParty = tab ? tab.url : details.referrer || '';
+    const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(firstParty) : null;
+    if (shields && shields.shieldsEnabled && shields.isolateThirdParty && isThirdPartyRequest(details.url, firstParty)) {
+      const headers = { ...details.requestHeaders };
+      delete headers.Cookie;
+      delete headers.cookie;
+      callback({ requestHeaders: headers });
+      return;
+    }
+    callback({ requestHeaders: details.requestHeaders });
+  });
+
+  sess.webRequest.onHeadersReceived((details, callback) => {
+    const tab = details.webContentsId ? findTabByWebContentsId(details.webContentsId) : null;
+    const firstParty = tab ? tab.url : details.referrer || '';
+    const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(firstParty) : null;
+    if (shields && shields.shieldsEnabled && shields.isolateThirdParty && isThirdPartyRequest(details.url, firstParty)) {
+      const headers = { ...details.responseHeaders };
+      delete headers['set-cookie'];
+      delete headers['Set-Cookie'];
+      callback({ responseHeaders: headers });
+      return;
+    }
+    callback({ responseHeaders: details.responseHeaders });
+  });
+
+  sess.on('will-download', (_event, item) => {
+    if (!browserDataStore) return;
+    const filename = item.getFilename() || 'download';
+    const downloadsDir = app.getPath('downloads');
+    const targetPath = path.join(downloadsDir, filename);
+    try {
+      item.setSavePath(targetPath);
+    } catch {
+      // fallback to Electron default
+    }
+
+    const rec = browserDataStore.addDownload({
+      filename,
+      url: item.getURL(),
+      mimeType: item.getMimeType(),
+      totalBytes: item.getTotalBytes(),
+      receivedBytes: item.getReceivedBytes(),
+      savePath: targetPath,
+      state: 'in_progress',
+    });
+    sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
+
+    item.on('updated', (_ev, state) => {
+      browserDataStore.updateDownload(rec.id, {
+        receivedBytes: item.getReceivedBytes(),
+        totalBytes: item.getTotalBytes(),
+        state: state === 'interrupted' ? 'interrupted' : 'in_progress',
+      });
+      sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
+    });
+
+    item.once('done', (_ev, state) => {
+      browserDataStore.updateDownload(rec.id, {
+        receivedBytes: item.getReceivedBytes(),
+        totalBytes: item.getTotalBytes(),
+        savePath: item.getSavePath() || targetPath,
+        state: state === 'completed' ? 'completed' : 'interrupted',
+      });
+      sendToShell('browser:downloads-updated', browserDataStore.listDownloads());
+      if (state === 'completed') {
+        sendToShell('autodom:toast', { message: `Downloaded ${filename}` });
+      }
+    });
+  });
 }
 
 async function applyViewportMode(tab) {
@@ -610,12 +772,22 @@ async function emergencyStop(targetTabId = null) {
   sendToShell('autodom:toast', { type: 'warn', message: 'Kill Switch activated — all automation stopped.' });
 }
 
-function createTab(initialUrl, makeActive = true) {
+function createTab(initialUrl, makeActive = true, opts = {}) {
   const id = crypto.randomUUID();
+  const isPrivate = Boolean(opts.isPrivate);
+  const containerId = isPrivate ? `private-${id.slice(0, 6)}` : String(opts.containerId || 'default');
+  const partition = isPrivate
+    ? `autodom-incognito-${id}`
+    : containerId === 'default'
+    ? 'persist:autodom-browser'
+    : `persist:autodom-container-${containerId}`;
+
+  configureSession(partition);
+
   const view = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, 'preload-page.js'),
-      partition: 'persist:autodom-browser',
+      partition,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -623,13 +795,18 @@ function createTab(initialUrl, makeActive = true) {
   });
 
   const targetUrl = normalizeNavigationUrl(initialUrl, demoServer.baseUrl);
+  const defaultDesktop = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] >= 768 : true;
   const tab = {
     id,
     view,
     url: targetUrl,
     title: 'Loading…',
     isLoading: true,
-    desktopMode: true,
+    desktopMode: opts.desktopMode !== undefined ? Boolean(opts.desktopMode) : defaultDesktop,
+    isPrivate,
+    containerId,
+    blockedCount: 0,
+    blockedPopupsCount: 0,
     xrayVisible: false,
     lastInspection: null,
     activeJobId: null,
@@ -649,10 +826,31 @@ function createTab(initialUrl, makeActive = true) {
   }
 
   const wc = view.webContents;
+  if (!tab.desktopMode) {
+    wc.setUserAgent(MOBILE_UA);
+  }
 
   wc.setWindowOpenHandler(({ url }) => {
-    createTab(url, true);
+    const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
+    const isAd = shouldBlockRequest(url, tab.url, shields, 'mainFrame').blocked;
+    const isPopupBlocked =
+      shields && shields.shieldsEnabled && shields.blockPopups && isThirdPartyRequest(url, tab.url);
+    if (isAd || isPopupBlocked) {
+      tab.blockedPopupsCount = (tab.blockedPopupsCount || 0) + 1;
+      emitStateUpdate();
+      sendToShell('autodom:toast', { message: 'Shields blocked a pop-up' });
+      return { action: 'deny' };
+    }
+    createTab(url, true, { isPrivate: tab.isPrivate, containerId: tab.containerId, desktopMode: tab.desktopMode });
     return { action: 'deny' };
+  });
+
+  wc.on('found-in-page', (_event, result) => {
+    sendToShell('browser:find-result', {
+      activeMatchOrdinal: result.activeMatchOrdinal || 0,
+      matches: result.matches || 0,
+      finalUpdate: Boolean(result.finalUpdate),
+    });
   });
 
   wc.on('before-input-event', (event, input) => {
@@ -680,6 +878,8 @@ function createTab(initialUrl, makeActive = true) {
     tab.url = url;
     tab.xrayVisible = false;
     tab.lastInspection = null;
+    tab.blockedCount = 0;
+    tab.blockedPopupsCount = 0;
     emitStateUpdate();
   });
 
@@ -704,7 +904,11 @@ function createTab(initialUrl, makeActive = true) {
     if (tab.executingJob) {
       tab.reloadedDuringRun = true;
     }
+    if (browserDataStore && !tab.isPrivate) {
+      browserDataStore.recordVisit({ url: tab.url, title: tab.title, isPrivate: false });
+    }
     await applyViewportMode(tab);
+    await syncChromePillForTab(tab);
     emitStateUpdate();
 
     // Attach login capture & autofill prompt for password forms
@@ -751,6 +955,16 @@ function createTab(initialUrl, makeActive = true) {
 function closeTab(tabId) {
   const tab = tabs.get(tabId);
   if (!tab) return;
+  if (tab.url && !tab.url.startsWith('about:') && !tab.isPrivate) {
+    closedTabs.unshift({
+      url: tab.url,
+      title: tab.title,
+      desktopMode: tab.desktopMode,
+      containerId: tab.containerId,
+      isPrivate: false,
+    });
+    if (closedTabs.length > 15) closedTabs = closedTabs.slice(0, 15);
+  }
   emergencyStop(tabId);
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.contentView.removeChildView(tab.view);
@@ -764,6 +978,8 @@ function closeTab(tabId) {
   } else if (activeTabId === tabId) {
     activeTabId = tabOrder[tabOrder.length - 1];
     layoutActiveTab();
+    const nextActive = tabs.get(activeTabId);
+    if (nextActive) syncChromePillForTab(nextActive);
   }
   emitStateUpdate();
 }
@@ -771,7 +987,10 @@ function closeTab(tabId) {
 function switchTab(tabId) {
   if (!tabs.has(tabId)) return;
   activeTabId = tabId;
+  chromeAutoHidden = false;
   layoutActiveTab();
+  const tab = tabs.get(activeTabId);
+  if (tab) syncChromePillForTab(tab);
   emitStateUpdate();
 }
 
@@ -826,11 +1045,13 @@ async function setupAutofillForTab(tab) {
           return window.__autodomNativeBridge.hudAction(${JSON.stringify(hudToken)}, action, payload);
         }
       };
-      globalThis.__AutoDomAutofill.attachLoginCapture(document, (captured) => {
-        if (window.__autodomNativeBridge && window.__autodomNativeBridge.loginCapture) {
-          window.__autodomNativeBridge.loginCapture(${JSON.stringify(loginToken)}, captured);
-        }
-      });
+      if (${JSON.stringify(!tab.isPrivate)}) {
+        globalThis.__AutoDomAutofill.attachLoginCapture(document, (captured) => {
+          if (window.__autodomNativeBridge && window.__autodomNativeBridge.loginCapture) {
+            window.__autodomNativeBridge.loginCapture(${JSON.stringify(loginToken)}, captured);
+          }
+        });
+      }
       const forms = globalThis.__AutoDomAutofill.detectLoginForms(document);
       return forms.length > 0;
     })();
@@ -875,8 +1096,9 @@ function registerIpcHandlers() {
   ipcMain.handle('shell:set-layout-insets', (_e, insets = {}) => {
     const nextTop = Math.round(Number(insets.top ?? chromeHeight));
     const nextBottom = Math.round(Number(insets.bottom ?? 0));
+    const nextOverlay = Boolean(insets.overlayOpen);
     let changed = false;
-    if (nextTop >= 44 && nextTop <= 360 && nextTop !== chromeHeight) {
+    if (nextTop >= 0 && nextTop <= 360 && nextTop !== chromeHeight) {
       chromeHeight = nextTop;
       changed = true;
     }
@@ -884,8 +1106,12 @@ function registerIpcHandlers() {
       bottomInset = nextBottom;
       changed = true;
     }
+    if (nextOverlay !== overlayOpen) {
+      overlayOpen = nextOverlay;
+      changed = true;
+    }
     if (changed) layoutActiveTab();
-    return { chromeHeight, bottomInset };
+    return { chromeHeight, bottomInset, overlayOpen };
   });
   ipcMain.handle('shell:toggle-desktop-mode', () => {
     const tab = tabs.get(activeTabId);
@@ -910,15 +1136,26 @@ function registerIpcHandlers() {
     }
     return tab.desktopMode;
   });
-  ipcMain.handle('shell:new-tab', (_e, url) => {
-    const tab = createTab(url || demoServer.baseUrl, true);
+  ipcMain.handle('shell:new-tab', (_e, url, opts) => {
+    const tab = createTab(url || demoServer.baseUrl, true, opts || {});
     return tab.id;
   });
   ipcMain.handle('shell:close-tab', (_e, tabId) => closeTab(tabId));
   ipcMain.handle('shell:switch-tab', (_e, tabId) => switchTab(tabId));
+  ipcMain.handle('shell:reopen-closed-tab', () => {
+    if (!closedTabs.length) return null;
+    const prev = closedTabs.shift();
+    const tab = createTab(prev.url, true, {
+      desktopMode: prev.desktopMode,
+      containerId: prev.containerId,
+      isPrivate: prev.isPrivate,
+    });
+    return tab.id;
+  });
   ipcMain.handle('shell:navigate', (_e, rawUrl) => {
     const tab = tabs.get(activeTabId);
     if (!tab) return;
+    chromeAutoHidden = false;
     const url = normalizeNavigationUrl(rawUrl, demoServer.baseUrl);
     tab.view.webContents.loadURL(url).catch(() => {});
   });
@@ -938,13 +1175,106 @@ function registerIpcHandlers() {
     const tab = tabs.get(activeTabId);
     if (tab) tab.view.webContents.reload();
   });
+  ipcMain.handle('shell:stop-loading', () => {
+    const tab = tabs.get(activeTabId);
+    if (tab) tab.view.webContents.stop();
+  });
+  ipcMain.handle('shell:set-immersive', async (_e, want) => {
+    immersiveMode = Boolean(want);
+    chromeAutoHidden = false;
+    const tab = tabs.get(activeTabId);
+    if (tab) await syncChromePillForTab(tab);
+    layoutActiveTab();
+    emitStateUpdate();
+    return immersiveMode;
+  });
+  ipcMain.handle('shell:reveal-chrome', async () => {
+    chromeAutoHidden = false;
+    immersiveMode = false;
+    const tab = tabs.get(activeTabId);
+    if (tab) await syncChromePillForTab(tab);
+    layoutActiveTab();
+    emitStateUpdate();
+    return true;
+  });
   ipcMain.handle('shell:set-drawer', (_e, { open, width, snap }) => {
     if (open !== undefined) drawerOpen = Boolean(open);
+    if (drawerOpen) {
+      chromeAutoHidden = false;
+      immersiveMode = false;
+    }
     if (width && Number(width) >= 320 && Number(width) <= 720) drawerWidth = Number(width);
     if (snap && ['peek', 'half', 'full'].includes(snap)) drawerSnap = snap;
     layoutActiveTab();
+    const tab = tabs.get(activeTabId);
+    if (tab) syncChromePillForTab(tab);
     emitStateUpdate();
     return { drawerOpen, drawerWidth, drawerSnap };
+  });
+
+  // Find in Page
+  ipcMain.handle('browser:find-in-page', (_e, query, opts = {}) => {
+    const tab = tabs.get(activeTabId);
+    if (!tab || !query) return 0;
+    return tab.view.webContents.findInPage(String(query), {
+      findNext: Boolean(opts.findNext),
+      forward: opts.forward !== false,
+    });
+  });
+  ipcMain.handle('browser:stop-find', () => {
+    const tab = tabs.get(activeTabId);
+    if (tab) tab.view.webContents.stopFindInPage('clearSelection');
+    return true;
+  });
+
+  // Bookmarks & Pinned Portals
+  ipcMain.handle('browser:bookmarks-list', (_e, opts) => browserDataStore.listBookmarks(opts || {}));
+  ipcMain.handle('browser:bookmarks-folders', () => browserDataStore.listFolders());
+  ipcMain.handle('browser:bookmarks-add', (_e, bm) => {
+    const saved = browserDataStore.addBookmark(bm);
+    emitStateUpdate();
+    return saved;
+  });
+  ipcMain.handle('browser:bookmarks-toggle', (_e, bm) => {
+    const res = browserDataStore.toggleBookmark(bm);
+    emitStateUpdate();
+    return res;
+  });
+  ipcMain.handle('browser:bookmarks-delete', (_e, id) => {
+    const ok = browserDataStore.deleteBookmark(id);
+    emitStateUpdate();
+    return ok;
+  });
+  ipcMain.handle('browser:pin-portal', (_e, item) => browserDataStore.pinPortal(item));
+  ipcMain.handle('browser:unpin-portal', (_e, url) => browserDataStore.unpinPortal(url));
+  ipcMain.handle('browser:pinned-list', () => browserDataStore.listPinned());
+
+  // History
+  ipcMain.handle('browser:history-search', (_e, query) => browserDataStore.searchHistory(query || ''));
+  ipcMain.handle('browser:history-delete', (_e, id) => browserDataStore.deleteHistoryEntry(id));
+  ipcMain.handle('browser:history-clear', (_e, range) => browserDataStore.clearHistory(range || 'all'));
+
+  // Downloads
+  ipcMain.handle('browser:downloads-list', () => browserDataStore.listDownloads());
+  ipcMain.handle('browser:downloads-open', async (_e, id) => {
+    const dl = browserDataStore.listDownloads().find((d) => d.id === id);
+    if (dl && dl.savePath) await shell.openPath(dl.savePath);
+    return true;
+  });
+  ipcMain.handle('browser:downloads-folder', (_e, id) => {
+    const dl = browserDataStore.listDownloads().find((d) => d.id === id);
+    if (dl && dl.savePath) shell.showItemInFolder(dl.savePath);
+    return true;
+  });
+  ipcMain.handle('browser:downloads-delete', (_e, id) => browserDataStore.deleteDownload(id));
+  ipcMain.handle('browser:downloads-clear', () => browserDataStore.clearDownloads());
+
+  // Privacy & Shields
+  ipcMain.handle('browser:shields-get', (_e, url) => browserDataStore.getShieldsForOrigin(url));
+  ipcMain.handle('browser:shields-set', (_e, url, patch) => {
+    const next = browserDataStore.setShieldsForOrigin(url, patch);
+    emitStateUpdate();
+    return next;
   });
 
   ipcMain.handle('autodom:inspect', (_e, opts) => inspectTab(activeTabId, opts));
@@ -1204,6 +1534,23 @@ function registerIpcHandlers() {
       sendToShell('autodom:xray-selected', payload);
     } else if (action === 'copyText') {
       clipboard.writeText(String(payload?.text || ''));
+    } else if (action === 'scrollChrome') {
+      const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+      if (winWidth < 768 && !immersiveMode && !drawerOpen && !overlayOpen) {
+        const nextHidden = Boolean(payload?.hidden);
+        if (nextHidden !== chromeAutoHidden) {
+          chromeAutoHidden = nextHidden;
+          await syncChromePillForTab(tab);
+          layoutActiveTab();
+          emitStateUpdate();
+        }
+      }
+    } else if (action === 'exitImmersive' || action === 'revealChrome') {
+      immersiveMode = false;
+      chromeAutoHidden = false;
+      await syncChromePillForTab(tab);
+      layoutActiveTab();
+      emitStateUpdate();
     } else if (action === 'pauseJob') {
       if (tab.activeJobId) {
         try {
@@ -1250,7 +1597,7 @@ function registerIpcHandlers() {
 
   ipcMain.handle('autodom:login-capture', (_e, { token, payload }) => {
     const tab = Array.from(tabs.values()).find((t) => t.view.webContents === _e.sender);
-    if (!tab || tab.loginToken !== token || !payload || !payload.password) return false;
+    if (!tab || tab.isPrivate || tab.loginToken !== token || !payload || !payload.password) return false;
     if (!vaultStore.getSettings().offerSave) return false;
     if (vaultStore.hasMatchingCredential(payload.origin, payload.username, payload.password)) {
       return false;
@@ -1339,7 +1686,13 @@ async function createAppWindow() {
   jobStore = new JobStore(path.join(userDataDir, 'autodom-jobs.json'));
   recipeStore = new RecipeStore(path.join(userDataDir, 'autodom-recipes.json'));
   vaultStore = new VaultStore(path.join(userDataDir, 'autodom-vault.json'), createVaultCodec());
-  demoServer = await startDemoServer();
+  browserDataStore = new BrowserDataStore(path.join(userDataDir, 'autodom-browser-data.json'));
+  demoServer = await startDemoServer({
+    getHomeData: () => ({
+      pinned: browserDataStore ? browserDataStore.listPinned() : [],
+      bookmarks: browserDataStore ? browserDataStore.listBookmarks() : [],
+    }),
+  });
 
   const browserSession = session.fromPartition('persist:autodom-browser');
   const cleanUa = browserSession
@@ -1347,7 +1700,7 @@ async function createAppWindow() {
     .replace(/\s*Electron\/[^\s]+/gi, '')
     .replace(/\s*autodom-browser\/[^\s]+/gi, '');
   DESKTOP_UA = cleanUa;
-  browserSession.setUserAgent(cleanUa);
+  configureSession('persist:autodom-browser');
 
   mainWindow = new BrowserWindow({
     width: 1440,
@@ -1395,6 +1748,7 @@ app.whenReady().then(async () => {
       jobStore,
       recipeStore,
       vaultStore,
+      browserDataStore,
       inspectTab,
       runDryRun,
       executeTabJob,

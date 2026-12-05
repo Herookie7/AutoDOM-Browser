@@ -1,0 +1,104 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const { BrowserDataStore } = require('../src/core/browser-data-store');
+const { shouldBlockRequest, isThirdPartyRequest } = require('../src/core/content-blocker');
+
+test('BrowserDataStore manages bookmarks with folders, search, pinned portals, and toggle', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-bdata-'));
+  const store = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
+
+  const b1 = store.addBookmark({
+    title: 'ERP Marks Portal',
+    url: 'https://portal.example.edu/marks',
+    folder: 'University',
+  });
+  const b2 = store.addBookmark({
+    title: 'HR Dashboard',
+    url: 'https://hr.example.com/',
+    folder: 'Work',
+  });
+
+  assert.ok(store.listFolders().includes('University'));
+  assert.equal(store.listBookmarks({ folder: 'University' }).length, 1);
+  assert.equal(store.listBookmarks({ query: 'marks' }).length, 1);
+  assert.equal(store.findBookmarkByUrl('https://portal.example.edu/marks').id, b1.id);
+
+  // Toggle removes existing bookmark
+  const toggledOff = store.toggleBookmark({ url: 'https://portal.example.edu/marks' });
+  assert.equal(toggledOff.bookmarked, false);
+  assert.equal(store.listBookmarks().length, 1);
+
+  // Pinned portals
+  store.pinPortal({ title: 'HR', url: 'https://hr.example.com/' });
+  assert.equal(store.listPinned().length, 1);
+  store.unpinPortal('https://hr.example.com/');
+  assert.equal(store.listPinned().length, 0);
+  assert.equal(store.deleteBookmark(b2.id), true);
+});
+
+test('BrowserDataStore records normal history, ignores Private/Incognito visits, and supports downloads + per-site Shields', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-bdata2-'));
+  const store = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
+
+  // Incognito visit MUST NOT be saved
+  const priv = store.recordVisit({ url: 'https://secret.example.com/bank', title: 'Private', isPrivate: true });
+  assert.equal(priv, null);
+  assert.equal(store.searchHistory().length, 0);
+
+  // Normal visits persist and search cleanly
+  store.recordVisit({ url: 'https://portal.example.edu/login', title: 'Staff Login', isPrivate: false });
+  store.recordVisit({ url: 'https://portal.example.edu/marks', title: 'Marks Entry', isPrivate: false });
+  assert.equal(store.searchHistory('marks').length, 1);
+
+  // Downloads tracking
+  const dl = store.addDownload({
+    filename: 'marks-report.csv',
+    url: 'https://portal.example.edu/report.csv',
+    totalBytes: 2048,
+    state: 'in_progress',
+  });
+  store.updateDownload(dl.id, { receivedBytes: 2048, state: 'completed', savePath: '/tmp/marks-report.csv' });
+  assert.equal(store.listDownloads()[0].state, 'completed');
+
+  // Shields per-origin override inherits defaults cleanly
+  const defaultShield = store.getShieldsForOrigin('https://portal.example.edu/marks');
+  assert.equal(defaultShield.shieldsEnabled, true);
+  assert.equal(defaultShield.blockAdsTrackers, true);
+
+  store.setShieldsForOrigin('https://portal.example.edu', { blockPopups: false, isolateThirdParty: false });
+  const reloaded = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
+  const siteShield = reloaded.getShieldsForOrigin('https://portal.example.edu/other');
+  assert.equal(siteShield.blockAdsTrackers, true);
+  assert.equal(siteShield.blockPopups, false);
+  assert.equal(siteShield.isolateThirdParty, false);
+
+  reloaded.clearHistory('all');
+  assert.equal(reloaded.searchHistory().length, 0);
+});
+
+test('ContentBlocker blocks ad/tracker hosts and 3rd-party telemetry without touching first-party portal requests', () => {
+  const pageUrl = 'https://portal.example.edu/marks';
+  const shieldsOn = { shieldsEnabled: true, blockAdsTrackers: true };
+  const shieldsOff = { shieldsEnabled: false, blockAdsTrackers: true };
+
+  assert.equal(isThirdPartyRequest('https://www.google-analytics.com/analytics.js', pageUrl), true);
+  assert.equal(isThirdPartyRequest('https://api.portal.example.edu/marks', pageUrl), false);
+
+  // Blocks known ad & tracker requests when enabled
+  assert.equal(shouldBlockRequest('https://www.google-analytics.com/analytics.js', pageUrl, shieldsOn).blocked, true);
+  assert.equal(shouldBlockRequest('https://stats.doubleclick.net/pixel', pageUrl, shieldsOn).blocked, true);
+  assert.equal(shouldBlockRequest('https://metrics.vendor.com/beacon', pageUrl, shieldsOn).blocked, true);
+
+  // Allows first-party scripts and localhost sandbox
+  assert.equal(shouldBlockRequest('https://portal.example.edu/assets/analytics.js', pageUrl, shieldsOn).blocked, false);
+  assert.equal(shouldBlockRequest('http://127.0.0.1:4512/portal/marks', pageUrl, shieldsOn).blocked, false);
+
+  // Respects per-site Shields toggle off
+  assert.equal(shouldBlockRequest('https://www.google-analytics.com/analytics.js', pageUrl, shieldsOff).blocked, false);
+});

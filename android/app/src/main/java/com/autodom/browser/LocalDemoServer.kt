@@ -261,7 +261,7 @@ class LocalDemoServer {
   <title>AutoDOM — New Tab</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f6f8; color: #14161a; padding: 28px 16px; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f6f8; color: #14161a; min-height: 100svh; min-height: 100dvh; padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
     .container { max-width: 720px; margin: 0 auto; }
     h1 { font-size: 20px; margin: 0 0 4px; }
     .sub { color: #525866; font-size: 13px; margin: 0 0 20px; }
