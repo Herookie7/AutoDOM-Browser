@@ -177,7 +177,8 @@ test('applyForceDark toggles dark and AMOLED modes while preserving media, input
   assert.equal(r2.applied, true);
   assert.equal(r2.mode, 'dark');
   assert.equal(doc.documentElement.getAttribute('data-autodom-dark'), 'dark');
-  assert.match(darkStyle.textContent, /data-autodom-dark="dark"[\s\S]*invert\(0\.91\)/);
+  assert.match(darkStyle.textContent, /data-autodom-dark="dark"[\s\S]*invert\(0\.92\)/);
+  assert.match(darkStyle.textContent, /::placeholder/);
 
   const r3 = applyForceDark(doc, 'off');
   assert.equal(r3.applied, false);

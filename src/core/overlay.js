@@ -315,6 +315,67 @@
           font-size: 12px;
           cursor: pointer;
         }
+        :host-context(html[data-autodom-dark="dark"]) .hud,
+        :host-context(html[data-theme="dark"]) .hud,
+        :host-context(html[data-autodom-dark="dark"]) .autofill-bar,
+        :host-context(html[data-theme="dark"]) .autofill-bar {
+          background: #181a21;
+          color: #f1f3f8;
+          border-color: #2c3140;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+        }
+        :host-context(html[data-autodom-dark="amoled"]) .hud,
+        :host-context(html[data-theme="amoled"]) .hud,
+        :host-context(html[data-autodom-dark="amoled"]) .autofill-bar,
+        :host-context(html[data-theme="amoled"]) .autofill-bar {
+          background: #0c0c0f;
+          color: #f5f5f7;
+          border-color: #24242f;
+          box-shadow: 0 10px 28px rgba(0, 0, 0, 0.78);
+        }
+        :host-context(html[data-autodom-dark]) .hud-title,
+        :host-context(html[data-autodom-dark]) .hud-sub,
+        :host-context(html[data-theme="dark"]) .hud-title,
+        :host-context(html[data-theme="dark"]) .hud-sub,
+        :host-context(html[data-theme="amoled"]) .hud-title,
+        :host-context(html[data-theme="amoled"]) .hud-sub {
+          color: #b4bccb;
+        }
+        :host-context(html[data-autodom-dark]) .progress-track,
+        :host-context(html[data-theme="dark"]) .progress-track,
+        :host-context(html[data-theme="amoled"]) .progress-track {
+          background: #252936;
+        }
+        :host-context(html[data-autodom-dark]) .btn-sec,
+        :host-context(html[data-theme="dark"]) .btn-sec,
+        :host-context(html[data-theme="amoled"]) .btn-sec {
+          background: #222633;
+          color: #f1f3f8;
+          border-color: #3c4256;
+        }
+        :host-context(html[data-autodom-dark]) .autofill-label,
+        :host-context(html[data-theme="dark"]) .autofill-label,
+        :host-context(html[data-theme="amoled"]) .autofill-label {
+          color: #f5f5f7;
+        }
+        :host-context(html[data-autodom-dark]) .autofill-user,
+        :host-context(html[data-theme="dark"]) .autofill-user,
+        :host-context(html[data-theme="amoled"]) .autofill-user {
+          color: #818cf8;
+        }
+        :host-context(html[data-autodom-dark]) .autofill-select,
+        :host-context(html[data-theme="dark"]) .autofill-select,
+        :host-context(html[data-theme="amoled"]) .autofill-select {
+          background: #1b1e28;
+          color: #f1f3f8;
+          border-color: #3c4256;
+        }
+        :host-context(html[data-autodom-dark]) .btn-dismiss,
+        :host-context(html[data-theme="dark"]) .btn-dismiss,
+        :host-context(html[data-theme="amoled"]) .btn-dismiss {
+          color: #b4bccb;
+          border-color: #3c4256;
+        }
         @media (max-width: 767px), (pointer: coarse) {
           .hud {
             left: 12px;

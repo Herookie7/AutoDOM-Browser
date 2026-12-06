@@ -117,6 +117,7 @@
     chkShieldAds: document.getElementById('chk-shield-ads'),
     chkShieldPopups: document.getElementById('chk-shield-popups'),
     chkShieldCookies: document.getElementById('chk-shield-cookies'),
+    appThemeBtns: Array.from(document.querySelectorAll('.app-theme-btn')),
     darkModeBtns: Array.from(document.querySelectorAll('.dark-mode-btn')),
     btnShieldZap: document.getElementById('btn-shield-zap'),
     btnShieldUnhide: document.getElementById('btn-shield-unhide'),
@@ -890,9 +891,13 @@ for (const row of autodom.data) {
     const popBlocked = shellState?.activeTab?.blockedPopupsCount || 0;
     els.shieldBlockedStats.textContent = `${blocked} trackers · ${popBlocked} pop-ups`;
     const activeTab = shellState?.activeTab;
-    const dm = activeTab?.darkMode || s.darkMode || 'off';
+    const appTheme = shellState?.appTheme || 'off';
+    for (const btn of els.appThemeBtns || []) {
+      btn.classList.toggle('active', (btn.dataset.appTheme || 'off') === appTheme);
+    }
+    const siteDm = activeTab?.siteDarkMode || s.siteDarkMode || 'auto';
     for (const btn of els.darkModeBtns) {
-      btn.classList.toggle('active', (btn.dataset.darkMode || 'off') === dm);
+      btn.classList.toggle('active', (btn.dataset.darkMode || 'auto') === siteDm);
     }
     const hiddenCnt = Number(activeTab?.hiddenCount) || 0;
     if (els.shieldHiddenCount) els.shieldHiddenCount.textContent = String(hiddenCnt);
@@ -1399,8 +1404,23 @@ for (const row of autodom.data) {
     }
   }
 
+  function applyShellTheme(mode) {
+    const clean = mode === 'amoled' || mode === 'dark' ? mode : 'off';
+    if (clean === 'off') {
+      document.documentElement.removeAttribute('data-theme');
+    } else {
+      document.documentElement.setAttribute('data-theme', clean);
+    }
+    try {
+      localStorage.setItem('autodom_app_theme', clean);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   function renderState(state) {
     shellState = state;
+    applyShellTheme(state?.appTheme || 'off');
     renderTabs(state);
     els.drawer.classList.toggle('collapsed', !state.drawerOpen);
     if (state.drawerSnap) {
@@ -1457,10 +1477,10 @@ for (const row of autodom.data) {
       const hiddenCount = Number(state.activeTab.hiddenCount) || 0;
       if (els.hiddenElementsCount) els.hiddenElementsCount.textContent = String(hiddenCount);
       if (els.btnUnhideElements) els.btnUnhideElements.classList.toggle('hidden', hiddenCount <= 0);
-      const dm = state.activeTab.darkMode || 'off';
+      const appTheme = state.appTheme || state.activeTab.darkMode || 'off';
       if (els.btnMenuDarkMode) {
-        els.btnMenuDarkMode.textContent = dm === 'amoled' ? 'Dark Mode: AMOLED' : dm === 'dark' ? 'Dark Mode: On' : 'Dark Mode: Off';
-        els.btnMenuDarkMode.classList.toggle('is-active', dm !== 'off');
+        els.btnMenuDarkMode.textContent = appTheme === 'amoled' ? 'Dark Mode: AMOLED' : appTheme === 'dark' ? 'Dark Mode: Dark' : 'Dark Mode: Off';
+        els.btnMenuDarkMode.classList.toggle('is-active', appTheme !== 'off');
       }
       els.passwordsDot.classList.toggle(
         'hidden',
@@ -2213,10 +2233,11 @@ for (const row of autodom.data) {
   }
   if (els.btnMenuDarkMode) {
     els.btnMenuDarkMode.addEventListener('click', async () => {
-      const cur = shellState?.activeTab?.darkMode || 'off';
+      const cur = shellState?.appTheme || 'off';
       const next = cur === 'off' ? 'dark' : cur === 'dark' ? 'amoled' : 'off';
+      applyShellTheme(next);
       if (api.setDarkMode) await api.setDarkMode(next);
-      showToast(next === 'amoled' ? 'AMOLED Dark Mode enabled' : next === 'dark' ? 'Force Dark Mode enabled' : 'Dark Mode off');
+      showToast(next === 'amoled' ? 'AMOLED Dark Mode enabled' : next === 'dark' ? 'Dark Mode enabled' : 'Light Mode enabled');
     });
   }
   if (els.btnMenuNewTab) {
@@ -2278,16 +2299,36 @@ for (const row of autodom.data) {
     });
   }
 
-  for (const btn of els.darkModeBtns) {
+  for (const btn of els.appThemeBtns || []) {
     btn.addEventListener('click', async () => {
-      const mode = btn.dataset.darkMode || 'off';
+      const mode = btn.dataset.appTheme || 'off';
+      applyShellTheme(mode);
       if (api.setDarkMode) {
         await api.setDarkMode(mode);
-      } else if (api.setShields) {
-        await api.setShields(shellState?.activeTab?.url || '', { darkMode: mode });
       }
       await refreshShields();
-      showToast(mode === 'amoled' ? 'AMOLED Dark Mode enabled' : mode === 'dark' ? 'Force Dark Mode enabled' : 'Dark Mode off');
+      showToast(mode === 'amoled' ? 'AMOLED Dark Mode enabled' : mode === 'dark' ? 'Dark Mode enabled' : 'Light Mode enabled');
+    });
+  }
+
+  for (const btn of els.darkModeBtns) {
+    btn.addEventListener('click', async () => {
+      const mode = btn.dataset.darkMode || 'auto';
+      if (api.setShields) {
+        await api.setShields(shellState?.activeTab?.url || '', { darkMode: mode });
+      } else if (api.setDarkMode && mode !== 'auto') {
+        await api.setDarkMode(mode);
+      }
+      await refreshShields();
+      showToast(
+        mode === 'auto'
+          ? 'Page dark mode set to Auto (follows app theme)'
+          : mode === 'amoled'
+            ? 'Site Force AMOLED enabled'
+            : mode === 'dark'
+              ? 'Site Force Dark enabled'
+              : 'Site Force Dark disabled'
+      );
     });
   }
 

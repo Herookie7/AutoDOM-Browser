@@ -23,9 +23,9 @@
       min-height: 100%;
     }
     html[${DARK_ATTR}="dark"] {
-      background-color: #f0f2f5 !important;
-      color: #111318 !important;
-      filter: invert(0.91) hue-rotate(180deg) contrast(1.04) !important;
+      background-color: #ffffff !important;
+      color: #000000 !important;
+      filter: invert(0.92) hue-rotate(180deg) contrast(1.06) !important;
       color-scheme: dark !important;
       min-height: 100%;
     }
@@ -45,6 +45,10 @@
     html[${DARK_ATTR}] select,
     html[${DARK_ATTR}] textarea {
       border-color: rgba(110, 120, 140, 0.55) !important;
+    }
+    html[${DARK_ATTR}] ::placeholder {
+      color: #555a66 !important;
+      opacity: 1 !important;
     }
   `;
 

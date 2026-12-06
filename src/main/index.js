@@ -77,14 +77,46 @@ let drawerWidth = 450;
 let drawerSnap = 'half';
 let pendingSaveCredential = null;
 
+function getThemeBgColor(mode) {
+  if (mode === 'amoled') return '#000000';
+  if (mode === 'dark') return '#12141a';
+  return '#ffffff';
+}
+
+function getAppTheme() {
+  return browserDataStore ? browserDataStore.getAppTheme() : 'off';
+}
+
+function appendThemeQueryIfStartUrl(rawUrl) {
+  if (!isStartPageUrl(rawUrl)) return rawUrl;
+  const u = String(rawUrl || '').trim();
+  if (!u || u === 'autodom://home' || u === 'autodom://start' || u.startsWith(START_PAGE_URL)) {
+    const t = getAppTheme();
+    return t === 'dark' || t === 'amoled' ? `${START_PAGE_URL}?theme=${t}` : START_PAGE_URL;
+  }
+  return rawUrl;
+}
+
+function syncAppWindowTheme() {
+  const bg = getThemeBgColor(getAppTheme());
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    try { mainWindow.setBackgroundColor(bg); } catch { /* ignore */ }
+  }
+  for (const tab of tabs.values()) {
+    if (tab && tab.view && !tab.view.webContents.isDestroyed() && typeof tab.view.setBackgroundColor === 'function') {
+      try { tab.view.setBackgroundColor(getThemeBgColor(getTabDarkMode(tab))); } catch { /* ignore */ }
+    }
+  }
+}
+
 function getDefaultHomeUrl() {
-  return IS_E2E_MODE && demoServer ? demoServer.baseUrl : START_PAGE_URL;
+  return IS_E2E_MODE && demoServer ? demoServer.baseUrl : appendThemeQueryIfStartUrl(START_PAGE_URL);
 }
 
 function isStartPageUrl(raw) {
   const u = String(raw || '').trim();
   if (!u || u === 'autodom://home' || u === 'autodom://start') return true;
-  if (u === START_PAGE_URL) return true;
+  if (u === START_PAGE_URL || u.startsWith(`${START_PAGE_URL}?`) || u.startsWith(`${START_PAGE_URL}#`)) return true;
   return /^file:.*\/renderer\/start\.html(\?|#|$)/i.test(u);
 }
 
@@ -134,11 +166,20 @@ function sendToShell(channel, payload) {
   }
 }
 
-function getTabDarkMode(tab) {
-  if (!tab) return 'off';
-  if (tab.isPrivate) return tab.privateDarkMode || 'off';
+function getTabSiteDarkOverride(tab) {
+  if (!tab) return 'auto';
+  if (tab.isPrivate) return ['off', 'dark', 'amoled'].includes(tab.privateDarkMode) ? tab.privateDarkMode : 'auto';
   const sh = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
-  return (sh && sh.darkMode) || 'off';
+  return (sh && sh.siteDarkMode) || 'auto';
+}
+
+function getTabDarkMode(tab) {
+  if (!tab) return getAppTheme();
+  if (tab.isPrivate) {
+    return ['off', 'dark', 'amoled'].includes(tab.privateDarkMode) ? tab.privateDarkMode : getAppTheme();
+  }
+  const sh = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
+  return (sh && sh.darkMode) || getAppTheme();
 }
 
 function getShellState() {
@@ -170,6 +211,7 @@ function getShellState() {
   return {
     e2eMode: IS_E2E_MODE,
     homeUrl: getDefaultHomeUrl(),
+    appTheme: getAppTheme(),
     drawerOpen,
     drawerWidth,
     drawerSnap,
@@ -194,6 +236,7 @@ function getShellState() {
           blockedPopupsCount: activeTab.blockedPopupsCount || 0,
           shieldsEnabled: activeShields.shieldsEnabled !== false,
           darkMode: getTabDarkMode(activeTab),
+          siteDarkMode: getTabSiteDarkOverride(activeTab),
           hiddenCount: Array.isArray(activeTab.hiddenSelectors) ? activeTab.hiddenSelectors.length : 0,
           isBookmarked,
           hasInjectedBottomUi: Boolean(activeTab.injectedUi && activeTab.injectedUi.hasInteractiveBottomUi),
@@ -775,13 +818,20 @@ async function applyViewportMode(tab) {
   const boundsW = tab.view && typeof tab.view.getBounds === 'function' ? tab.view.getBounds().width : 0;
   const targetW = boundsW > 0 ? boundsW : winWidth;
   const darkMode = getTabDarkMode(tab);
+  if (typeof tab.view.setBackgroundColor === 'function') {
+    try { tab.view.setBackgroundColor(getThemeBgColor(darkMode)); } catch { /* ignore */ }
+  }
+  const isStart = isStartPageUrl(tab.url);
+  const darkExpr = isStart
+    ? `if (typeof window.__autodomSetStartTheme === 'function') window.__autodomSetStartTheme(${JSON.stringify(darkMode)}); if (globalThis.__AutoDomViewportFit) globalThis.__AutoDomViewportFit.applyForceDark(document, 'off');`
+    : `globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});`;
   try {
     if (!tab.desktopMode) {
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
           const r = globalThis.__AutoDomViewportFit.applyFitMobile(document, { viewportWidth: ${JSON.stringify(targetW)} });
-          globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});
+          ${darkExpr}
           return r;
         })();
       `);
@@ -790,7 +840,7 @@ async function applyViewportMode(tab) {
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
           const r = globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
-          globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});
+          ${darkExpr}
           return r;
         })();
       `);
@@ -799,7 +849,7 @@ async function applyViewportMode(tab) {
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
           const r = globalThis.__AutoDomViewportFit.removeFitMobile(document);
-          globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});
+          ${darkExpr}
           return r;
         })();
       `);
@@ -1268,7 +1318,7 @@ function createAndAttachTabView(tab) {
     },
   });
   if (typeof view.setBackgroundColor === 'function') {
-    view.setBackgroundColor('#ffffff');
+    view.setBackgroundColor(getThemeBgColor(getTabDarkMode(tab)));
   }
   tab.view = view;
   tab.isSleeping = false;
@@ -1456,7 +1506,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     lastActiveAt: Date.now(),
     desktopMode: opts.desktopMode !== undefined ? Boolean(opts.desktopMode) : defaultDesktop,
     isPrivate,
-    privateDarkMode: 'off',
+    privateDarkMode: null,
     hiddenSelectors: [],
     blockedCount: 0,
     blockedPopupsCount: 0,
@@ -1488,7 +1538,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     view.setVisible(false);
   }
 
-  view.webContents.loadURL(targetUrl).catch(() => {});
+  view.webContents.loadURL(appendThemeQueryIfStartUrl(targetUrl)).catch(() => {});
   if (!opts.skipSessionSave && !tab.isPrivate) persistSessionState();
   emitStateUpdate();
   return tab;
@@ -1536,7 +1586,7 @@ function wakeTab(tab) {
   } else {
     layoutActiveTab();
   }
-  view.webContents.loadURL(tab.url || getDefaultHomeUrl()).catch(() => {});
+  view.webContents.loadURL(appendThemeQueryIfStartUrl(tab.url || getDefaultHomeUrl())).catch(() => {});
   emitStateUpdate();
   return tab;
 }
@@ -1792,7 +1842,7 @@ function registerIpcHandlers() {
     if (!tab) return;
     if (tab.isSleeping || !tab.view) wakeTab(tab);
     chromeAutoHidden = false;
-    const url = normalizeNavigationUrl(rawUrl, getDefaultHomeUrl());
+    const url = appendThemeQueryIfStartUrl(normalizeNavigationUrl(rawUrl, getDefaultHomeUrl()));
     tab.view.webContents.loadURL(url).catch(() => {});
   });
   ipcMain.handle('shell:sleep-idle-tabs', () => sleepIdleTabs(0));
@@ -1995,10 +2045,29 @@ function registerIpcHandlers() {
   });
 
   // Privacy, Shields & Page Appearance
-  ipcMain.handle('browser:shields-get', (_e, url) => browserDataStore.getShieldsForOrigin(url));
-  ipcMain.handle('browser:shields-set', async (_e, url, patch) => {
-    const next = browserDataStore.setShieldsForOrigin(url, patch);
+  ipcMain.handle('browser:shields-get', (_e, url) => {
     const activeTab = tabs.get(activeTabId);
+    const sh = browserDataStore.getShieldsForOrigin(url);
+    if (activeTab && activeTab.isPrivate && (!url || url === activeTab.url)) {
+      return {
+        ...sh,
+        darkMode: getTabDarkMode(activeTab),
+        siteDarkMode: getTabSiteDarkOverride(activeTab),
+      };
+    }
+    return sh;
+  });
+  ipcMain.handle('browser:shields-set', async (_e, url, patch) => {
+    const activeTab = tabs.get(activeTabId);
+    let next = browserDataStore.setShieldsForOrigin(url, patch);
+    if (activeTab && activeTab.isPrivate && patch && patch.darkMode !== undefined) {
+      activeTab.privateDarkMode = ['off', 'dark', 'amoled'].includes(patch.darkMode) ? patch.darkMode : null;
+      next = {
+        ...next,
+        darkMode: getTabDarkMode(activeTab),
+        siteDarkMode: getTabSiteDarkOverride(activeTab),
+      };
+    }
     if (activeTab) {
       await syncShieldsCosmetic(activeTab);
       if (patch && patch.darkMode !== undefined) await applyViewportMode(activeTab);
@@ -2007,15 +2076,24 @@ function registerIpcHandlers() {
     return next;
   });
   ipcMain.handle('browser:set-dark-mode', async (_e, mode) => {
-    const tab = tabs.get(activeTabId);
-    if (!tab) return 'off';
     const nextMode = mode === 'amoled' || mode === 'dark' ? mode : 'off';
-    if (tab.isPrivate) {
-      tab.privateDarkMode = nextMode;
-    } else if (browserDataStore) {
-      browserDataStore.setShieldsForOrigin(tab.url, { darkMode: nextMode });
+    if (browserDataStore) {
+      browserDataStore.setAppTheme(nextMode);
     }
-    await applyViewportMode(tab);
+    const tab = tabs.get(activeTabId);
+    if (tab) {
+      if (tab.isPrivate) {
+        tab.privateDarkMode = null;
+      } else if (browserDataStore && tab.url && !isStartPageUrl(tab.url)) {
+        browserDataStore.setShieldsForOrigin(tab.url, { darkMode: 'auto' });
+      }
+    }
+    syncAppWindowTheme();
+    for (const t of tabs.values()) {
+      if (t && t.view && !t.view.webContents.isDestroyed()) {
+        await applyViewportMode(t);
+      }
+    }
     emitStateUpdate();
     return nextMode;
   });
@@ -2562,7 +2640,7 @@ async function createAppWindow() {
       ? { x: -32000, y: -32000, show: false, skipTaskbar: true, focusable: false, opacity: 0 }
       : { show: true }),
     title: 'AutoDOM Browser',
-    backgroundColor: '#ffffff',
+    backgroundColor: getThemeBgColor(getAppTheme()),
     webPreferences: {
       preload: path.join(__dirname, 'preload-shell.js'),
       contextIsolation: true,

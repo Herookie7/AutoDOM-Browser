@@ -575,11 +575,13 @@ class AndroidBrowserDataStore(context: Context) {
     private val pinned = LinkedHashMap<String, JSONObject>()
     private val downloads = mutableListOf<JSONObject>()
     private val originShields = LinkedHashMap<String, JSONObject>()
+    private var appTheme: String = "off"
     private var defaultShields = JSONObject()
         .put("shieldsEnabled", true)
         .put("blockAdsTrackers", true)
         .put("blockPopups", true)
         .put("isolateThirdParty", true)
+        .put("darkMode", "off")
 
     init {
         load()
@@ -632,6 +634,9 @@ class AndroidBrowserDataStore(context: Context) {
             root.optJSONObject("defaultShields")?.let { ds ->
                 defaultShields = JSONObject(ds.toString())
             }
+            val savedTheme = root.optString("appTheme", defaultShields.optString("darkMode", "off"))
+            appTheme = if (savedTheme in listOf("off", "dark", "amoled")) savedTheme else "off"
+            defaultShields.put("darkMode", appTheme)
             root.optJSONObject("originShields")?.let { os ->
                 val it = os.keys()
                 while (it.hasNext()) {
@@ -656,10 +661,23 @@ class AndroidBrowserDataStore(context: Context) {
             .put("history", hArr)
             .put("pinned", pArr)
             .put("downloads", dArr)
+            .put("appTheme", appTheme)
             .put("defaultShields", defaultShields)
             .put("originShields", osObj)
         val ed = prefs.edit().putString("data_json", root.toString())
         if (immediate) ed.commit() else ed.apply()
+    }
+
+    @Synchronized
+    fun getAppTheme(): String = if (appTheme in listOf("off", "dark", "amoled")) appTheme else "off"
+
+    @Synchronized
+    fun setAppTheme(mode: String): String {
+        val next = if (mode in listOf("off", "dark", "amoled")) mode else "off"
+        appTheme = next
+        defaultShields.put("darkMode", next)
+        save()
+        return next
     }
 
     @Synchronized
@@ -878,31 +896,34 @@ class AndroidBrowserDataStore(context: Context) {
     fun getShieldsForOrigin(urlOrOrigin: String?): JSONObject {
         val origin = normalizeOrigin(urlOrOrigin)
         val ov = if (origin.isNotEmpty()) originShields[origin] else null
+        val siteDm = ov?.optString("darkMode")?.takeIf { it in listOf("off", "dark", "amoled") } ?: "auto"
+        val dm = if (siteDm != "auto") siteDm else getAppTheme()
         return JSONObject().apply {
             put("origin", origin)
             put("shieldsEnabled", ov?.optBoolean("shieldsEnabled", defaultShields.optBoolean("shieldsEnabled", true)) ?: defaultShields.optBoolean("shieldsEnabled", true))
             put("blockAdsTrackers", ov?.optBoolean("blockAdsTrackers", defaultShields.optBoolean("blockAdsTrackers", true)) ?: defaultShields.optBoolean("blockAdsTrackers", true))
             put("blockPopups", ov?.optBoolean("blockPopups", defaultShields.optBoolean("blockPopups", true)) ?: defaultShields.optBoolean("blockPopups", true))
             put("isolateThirdParty", ov?.optBoolean("isolateThirdParty", defaultShields.optBoolean("isolateThirdParty", true)) ?: defaultShields.optBoolean("isolateThirdParty", true))
-            val dm = ov?.optString("darkMode")?.takeIf { it in listOf("off", "dark", "amoled") }
-                ?: defaultShields.optString("darkMode", "off").takeIf { it in listOf("off", "dark", "amoled") }
-                ?: "off"
             put("darkMode", dm)
+            put("siteDarkMode", siteDm)
         }
     }
 
     @Synchronized
     fun setShieldsForOrigin(urlOrOrigin: String?, patch: JSONObject): JSONObject {
         val origin = normalizeOrigin(urlOrOrigin)
-        if (origin.isEmpty()) return defaultShields
+        if (origin.isEmpty()) return JSONObject(defaultShields.toString()).put("darkMode", getAppTheme()).put("siteDarkMode", "auto")
         val prev = originShields[origin] ?: JSONObject()
         val next = JSONObject(prev.toString())
         for (k in listOf("shieldsEnabled", "blockAdsTrackers", "blockPopups", "isolateThirdParty")) {
             if (patch.has(k)) next.put(k, patch.optBoolean(k))
         }
         if (patch.has("darkMode")) {
-            val dm = patch.optString("darkMode", "off")
-            if (dm in listOf("off", "dark", "amoled")) next.put("darkMode", dm)
+            val dm = patch.optString("darkMode", "")
+            when {
+                dm == "auto" || dm.isBlank() -> next.remove("darkMode")
+                dm in listOf("off", "dark", "amoled") -> next.put("darkMode", dm)
+            }
         }
         originShields[origin] = next
         save()

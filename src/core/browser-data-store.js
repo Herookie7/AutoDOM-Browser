@@ -59,6 +59,7 @@
         isolateThirdParty: true,
         darkMode: 'off',
       };
+      this.appTheme = 'off';
       this.originShields = {};
       this.load();
     }
@@ -94,6 +95,14 @@
           darkMode: dm,
         };
       }
+      if (['off', 'dark', 'amoled'].includes(parsed.appTheme)) {
+        this.appTheme = parsed.appTheme;
+      } else {
+        this.appTheme = ['off', 'dark', 'amoled'].includes(this.defaultShields.darkMode)
+          ? this.defaultShields.darkMode
+          : 'off';
+      }
+      this.defaultShields.darkMode = this.appTheme;
       if (parsed.originShields && typeof parsed.originShields === 'object') {
         this.originShields = { ...parsed.originShields };
       }
@@ -106,6 +115,7 @@
         history: this.history.slice(0, 500),
         pinned: Array.from(this.pinned.values()),
         downloads: this.downloads.slice(0, 100),
+        appTheme: this.appTheme,
         defaultShields: this.defaultShields,
         originShields: this.originShields,
       });
@@ -372,7 +382,19 @@
       return true;
     }
 
-    // Shields / Privacy Settings
+    // Theme & Shields / Privacy Settings
+    getAppTheme() {
+      return ['off', 'dark', 'amoled'].includes(this.appTheme) ? this.appTheme : 'off';
+    }
+
+    setAppTheme(mode) {
+      const next = ['off', 'dark', 'amoled'].includes(mode) ? mode : 'off';
+      this.appTheme = next;
+      this.defaultShields.darkMode = next;
+      this.save();
+      return next;
+    }
+
     getDefaultShields() {
       return { ...this.defaultShields };
     }
@@ -381,6 +403,10 @@
       for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {
         if (patch[k] !== undefined) this.defaultShields[k] = Boolean(patch[k]);
       }
+      if (patch.darkMode !== undefined && ['off', 'dark', 'amoled'].includes(patch.darkMode)) {
+        this.appTheme = patch.darkMode;
+        this.defaultShields.darkMode = patch.darkMode;
+      }
       this.save();
       return this.getDefaultShields();
     }
@@ -388,9 +414,8 @@
     getShieldsForOrigin(urlOrOrigin) {
       const origin = normalizeOrigin(urlOrOrigin);
       const override = origin && this.originShields[origin] ? this.originShields[origin] : {};
-      const dm = ['off', 'dark', 'amoled'].includes(override.darkMode)
-        ? override.darkMode
-        : this.defaultShields.darkMode || 'off';
+      const siteDarkMode = ['off', 'dark', 'amoled'].includes(override.darkMode) ? override.darkMode : 'auto';
+      const dm = siteDarkMode !== 'auto' ? siteDarkMode : this.getAppTheme();
       return {
         origin,
         shieldsEnabled: override.shieldsEnabled !== undefined ? override.shieldsEnabled : this.defaultShields.shieldsEnabled,
@@ -398,6 +423,7 @@
         blockPopups: override.blockPopups !== undefined ? override.blockPopups : this.defaultShields.blockPopups,
         isolateThirdParty: override.isolateThirdParty !== undefined ? override.isolateThirdParty : this.defaultShields.isolateThirdParty,
         darkMode: dm,
+        siteDarkMode,
         hasOverride: Boolean(origin && this.originShields[origin]),
       };
     }
@@ -410,7 +436,9 @@
       for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {
         if (patch[k] !== undefined) next[k] = Boolean(patch[k]);
       }
-      if (patch.darkMode !== undefined && ['off', 'dark', 'amoled'].includes(patch.darkMode)) {
+      if (patch.darkMode === 'auto' || patch.darkMode === null || patch.darkMode === '') {
+        delete next.darkMode;
+      } else if (patch.darkMode !== undefined && ['off', 'dark', 'amoled'].includes(patch.darkMode)) {
         next.darkMode = patch.darkMode;
       }
       this.originShields[origin] = next;

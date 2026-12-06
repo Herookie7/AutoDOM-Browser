@@ -4,6 +4,14 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
   <title>AutoDOM Browser</title>
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem('autodom_app_theme');
+        if (t === 'dark' || t === 'amoled') document.documentElement.setAttribute('data-theme', t);
+      } catch (e) {}
+    })();
+  </script>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -647,13 +655,21 @@
         <div class="card-block">
           <div class="section-row">
             <div>
-              <h3 class="card-title">Site Display &amp; Distraction Hider</h3>
-              <p class="card-sub">Per-site dark inverter &amp; in-session banner remover</p>
+              <h3 class="card-title">Browser &amp; Page Appearance</h3>
+              <p class="card-sub">Switch full app theme and per-site webpage inverter</p>
             </div>
           </div>
-          <div class="viewport-toggle" style="display:flex;width:100%;margin:8px 0;" role="group" aria-label="Force Dark Mode">
-            <button class="vp-btn active dark-mode-btn" data-dark-mode="off" type="button" style="flex:1;">Off</button>
-            <button class="vp-btn dark-mode-btn" data-dark-mode="dark" type="button" style="flex:1;">Force Dark</button>
+          <div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin:6px 0 4px;">App &amp; Default Theme</div>
+          <div class="viewport-toggle" style="display:flex;width:100%;margin-bottom:10px;" role="group" aria-label="App Theme">
+            <button class="vp-btn active app-theme-btn" data-app-theme="off" type="button" style="flex:1;">Light</button>
+            <button class="vp-btn app-theme-btn" data-app-theme="dark" type="button" style="flex:1;">Dark</button>
+            <button class="vp-btn app-theme-btn" data-app-theme="amoled" type="button" style="flex:1;">AMOLED</button>
+          </div>
+          <div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin:0 0 4px;">This Site Force Dark</div>
+          <div class="viewport-toggle" style="display:flex;width:100%;margin-bottom:8px;" role="group" aria-label="Site Dark Mode Override">
+            <button class="vp-btn active dark-mode-btn" data-dark-mode="auto" type="button" style="flex:1;">Auto</button>
+            <button class="vp-btn dark-mode-btn" data-dark-mode="off" type="button" style="flex:1;">Off</button>
+            <button class="vp-btn dark-mode-btn" data-dark-mode="dark" type="button" style="flex:1;">Dark</button>
             <button class="vp-btn dark-mode-btn" data-dark-mode="amoled" type="button" style="flex:1;">AMOLED</button>
           </div>
           <div class="btn-row">

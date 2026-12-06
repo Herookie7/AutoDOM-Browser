@@ -9,11 +9,13 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsetsController
 import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -49,7 +51,7 @@ class MainActivity : Activity() {
         var lastActiveAt: Long = System.currentTimeMillis(),
         var desktopMode: Boolean = false,
         var isPrivate: Boolean = false,
-        var privateDarkMode: String = "off",
+        var privateDarkMode: String? = null,
         val hiddenSelectors: MutableList<String> = mutableListOf(),
         var blockedCount: Int = 0,
         var blockedPopupsCount: Int = 0,
@@ -202,6 +204,7 @@ class MainActivity : Activity() {
         )
 
         setContentView(rootContainer)
+        applyAppWindowTheme()
         rootContainer.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
             if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
                 uiHandler.post {
@@ -370,15 +373,87 @@ class MainActivity : Activity() {
         val allowThirdParty = !tab.isPrivate &&
             !(shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("isolateThirdParty", true))
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, allowThirdParty)
-        wv.setBackgroundColor(if (getTabDarkMode(tab) != "off") Color.BLACK else Color.WHITE)
+        wv.setBackgroundColor(getThemeBgColor(getTabDarkMode(tab)))
         wv.scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
         wv.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         if (resetScale) wv.setInitialScale(0)
     }
 
-    private fun getTabDarkMode(tab: TabState): String {
-        if (tab.isPrivate) return tab.privateDarkMode
-        return browserDataStore.getShieldsForOrigin(tab.url).optString("darkMode", "off")
+    private fun getAppTheme(): String = browserDataStore.getAppTheme()
+
+    private fun getThemeBgColor(mode: String?): Int = when (mode) {
+        "amoled" -> Color.BLACK
+        "dark" -> Color.parseColor("#12141A")
+        else -> Color.WHITE
+    }
+
+    private fun applyAppWindowTheme() {
+        val theme = getAppTheme()
+        val statusBg = when (theme) {
+            "amoled" -> Color.BLACK
+            "dark" -> Color.parseColor("#181A21")
+            else -> Color.parseColor("#EBEDF0")
+        }
+        val navBg = when (theme) {
+            "amoled" -> Color.BLACK
+            "dark" -> Color.parseColor("#181A21")
+            else -> Color.parseColor("#F5F6F8")
+        }
+        val canvasBg = getThemeBgColor(theme)
+        val lightIcons = theme == "off"
+
+        uiHandler.post {
+            @Suppress("DEPRECATION")
+            window.statusBarColor = statusBg
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = navBg
+
+            if (Build.VERSION.SDK_INT >= 30) {
+                window.insetsController?.let { ctrl ->
+                    val mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS or
+                        WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS
+                    val flags = if (lightIcons) mask else 0
+                    ctrl.setSystemBarsAppearance(flags, mask)
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                var vis = window.decorView.systemUiVisibility
+                @Suppress("DEPRECATION")
+                vis = if (lightIcons) {
+                    vis or View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
+                } else {
+                    vis and (View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR).inv()
+                }
+                @Suppress("DEPRECATION")
+                window.decorView.systemUiVisibility = vis
+            }
+
+            if (::rootContainer.isInitialized) rootContainer.setBackgroundColor(canvasBg)
+            if (::pageContainer.isInitialized) pageContainer.setBackgroundColor(canvasBg)
+            if (::shellWebView.isInitialized) shellWebView.setBackgroundColor(navBg)
+
+            for (t in tabs.values) {
+                t.webView?.setBackgroundColor(getThemeBgColor(getTabDarkMode(t)))
+            }
+        }
+    }
+
+    private fun getTabSiteDarkOverride(tab: TabState?): String {
+        if (tab == null) return "auto"
+        if (tab.isPrivate) return tab.privateDarkMode?.takeIf { it in listOf("off", "dark", "amoled") } ?: "auto"
+        return browserDataStore.getShieldsForOrigin(tab.url).optString("siteDarkMode", "auto")
+    }
+
+    private fun getTabDarkMode(tab: TabState?): String {
+        if (tab == null) return getAppTheme()
+        if (tab.isPrivate) return tab.privateDarkMode?.takeIf { it in listOf("off", "dark", "amoled") } ?: getAppTheme()
+        return browserDataStore.getShieldsForOrigin(tab.url).optString("darkMode", getAppTheme())
+    }
+
+    private fun appendThemeQueryIfStartUrl(rawUrl: String): String {
+        if (!isStartPageUrl(rawUrl)) return rawUrl
+        val t = getAppTheme()
+        return if (t == "dark" || t == "amoled") "$START_PAGE_URL?theme=$t" else START_PAGE_URL
     }
 
     private fun syncHiddenElements(tab: TabState) {
@@ -421,12 +496,19 @@ class MainActivity : Activity() {
     private fun applyViewportMode(tab: TabState) {
         val wv = tab.webView ?: return
         val darkMode = getTabDarkMode(tab)
+        uiHandler.post { wv.setBackgroundColor(getThemeBgColor(darkMode)) }
+        val isStart = isStartPageUrl(tab.url)
+        val darkExpr = if (isStart) {
+            "if (typeof window.__autodomSetStartTheme === 'function') window.__autodomSetStartTheme(${JSONObject.quote(darkMode)}); if (globalThis.__AutoDomViewportFit) globalThis.__AutoDomViewportFit.applyForceDark(document, 'off');"
+        } else {
+            "globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSONObject.quote(darkMode)});"
+        }
         val js = if (tab.desktopMode) {
             """
             (() => {
               if (!globalThis.__AutoDomViewportFit) { $viewportFitSource }
               const r = globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
-              globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSONObject.quote(darkMode)});
+              $darkExpr
               return r;
             })();
             """.trimIndent()
@@ -435,7 +517,7 @@ class MainActivity : Activity() {
             (() => {
               if (!globalThis.__AutoDomViewportFit) { $viewportFitSource }
               const r = globalThis.__AutoDomViewportFit.applyFitMobile(document);
-              globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSONObject.quote(darkMode)});
+              $darkExpr
               return r;
             })();
             """.trimIndent()
@@ -492,7 +574,8 @@ class MainActivity : Activity() {
     private fun normalizeUrl(rawInput: String?): String {
         val input = (rawInput ?: "").trim()
         return when {
-            input.isEmpty() || input == "autodom://home" || input == "autodom://start" -> START_PAGE_URL
+            input.isEmpty() || input == "autodom://home" || input == "autodom://start" -> appendThemeQueryIfStartUrl(START_PAGE_URL)
+            isStartPageUrl(input) -> appendThemeQueryIfStartUrl(input)
             Regex("^(https?|file)://", RegexOption.IGNORE_CASE).containsMatchIn(input) -> input
             Regex("^(localhost|127\\.0\\.0\\.1)(:\\d+)?(/.*)?$", RegexOption.IGNORE_CASE).matches(input) -> "http://$input"
             Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$").matches(input) -> "https://$input"
@@ -858,7 +941,7 @@ class MainActivity : Activity() {
         tab.pendingRestoreScrollY = maxOf(0, tab.lastScrollY)
         val wv = createAndAttachTabWebView(tab)
         updateLayoutBounds()
-        wv.loadUrl(tab.url.ifBlank { START_PAGE_URL })
+        wv.loadUrl(appendThemeQueryIfStartUrl(tab.url.ifBlank { START_PAGE_URL }))
         emitStateUpdate()
         return wv
     }
@@ -1621,6 +1704,7 @@ class MainActivity : Activity() {
         return JSONObject().apply {
             put("e2eMode", false)
             put("homeUrl", START_PAGE_URL)
+            put("appTheme", getAppTheme())
             put("drawerOpen", drawerOpen)
             put("drawerWidth", 450)
             put("drawerSnap", drawerSnap)
@@ -1645,6 +1729,7 @@ class MainActivity : Activity() {
                     put("blockedPopupsCount", activeTab.blockedPopupsCount)
                     put("shieldsEnabled", activeShields?.optBoolean("shieldsEnabled", true) ?: true)
                     put("darkMode", getTabDarkMode(activeTab))
+                    put("siteDarkMode", getTabSiteDarkOverride(activeTab))
                     put("hiddenCount", activeTab.hiddenSelectors.size)
                     put("isBookmarked", isBookmarked)
                     put("hasInjectedBottomUi", activeTab.hasInjectedBottomUi)
@@ -2370,13 +2455,26 @@ class MainActivity : Activity() {
                         }
                         "browser:shields-get" -> {
                             val url = payload?.let { JSONObject("{\"v\":$it}").optString("v") } ?: activeTabId?.let { tabs[it]?.url }
-                            resolveShellRequest(reqId, null, browserDataStore.getShieldsForOrigin(url).toString())
+                            val sh = browserDataStore.getShieldsForOrigin(url)
+                            val activeTab = activeTabId?.let { tabs[it] }
+                            if (activeTab != null && activeTab.isPrivate && (url.isNullOrBlank() || url == activeTab.url)) {
+                                sh.put("darkMode", getTabDarkMode(activeTab))
+                                sh.put("siteDarkMode", getTabSiteDarkOverride(activeTab))
+                            }
+                            resolveShellRequest(reqId, null, sh.toString())
                         }
                         "browser:shields-set" -> {
                             val obj = JSONObject(payload ?: "{}")
                             val patch = obj.optJSONObject("patch") ?: JSONObject()
                             val next = browserDataStore.setShieldsForOrigin(obj.optString("url"), patch)
-                            activeTabId?.let { tabs[it] }?.let {
+                            val activeTab = activeTabId?.let { tabs[it] }
+                            if (activeTab != null && activeTab.isPrivate && patch.has("darkMode")) {
+                                val dm = patch.optString("darkMode", "auto")
+                                activeTab.privateDarkMode = if (dm in listOf("off", "dark", "amoled")) dm else null
+                                next.put("darkMode", getTabDarkMode(activeTab))
+                                next.put("siteDarkMode", getTabSiteDarkOverride(activeTab))
+                            }
+                            activeTab?.let {
                                 applyPageWebSettings(it)
                                 syncShieldsCosmetic(it)
                                 if (patch.has("darkMode")) applyViewportMode(it)
@@ -2385,22 +2483,26 @@ class MainActivity : Activity() {
                             resolveShellRequest(reqId, null, next.toString())
                         }
                         "browser:set-dark-mode" -> {
+                            val rawMode = payload?.let { JSONObject("{\"v\":$it}").optString("v", "off") } ?: "off"
+                            val nextMode = if (rawMode == "amoled" || rawMode == "dark") rawMode else "off"
+                            browserDataStore.setAppTheme(nextMode)
                             val tab = activeTabId?.let { tabs[it] }
-                            if (tab == null) {
-                                resolveShellRequest(reqId, null, JSONObject.quote("off"))
-                            } else {
-                                val rawMode = payload?.let { JSONObject("{\"v\":$it}").optString("v", "off") } ?: "off"
-                                val nextMode = if (rawMode == "amoled" || rawMode == "dark") rawMode else "off"
+                            if (tab != null) {
                                 if (tab.isPrivate) {
-                                    tab.privateDarkMode = nextMode
-                                } else {
-                                    browserDataStore.setShieldsForOrigin(tab.url, JSONObject().put("darkMode", nextMode))
+                                    tab.privateDarkMode = null
+                                } else if (tab.url.isNotBlank() && !isStartPageUrl(tab.url)) {
+                                    browserDataStore.setShieldsForOrigin(tab.url, JSONObject().put("darkMode", "auto"))
                                 }
-                                applyPageWebSettings(tab)
-                                applyViewportMode(tab)
-                                emitStateUpdate()
-                                resolveShellRequest(reqId, null, JSONObject.quote(nextMode))
                             }
+                            applyAppWindowTheme()
+                            for (t in tabs.values) {
+                                if (t.webView != null && !t.isSleeping) {
+                                    applyPageWebSettings(t)
+                                    applyViewportMode(t)
+                                }
+                            }
+                            emitStateUpdate()
+                            resolveShellRequest(reqId, null, JSONObject.quote(nextMode))
                         }
                         else -> resolveShellRequest(reqId, null, "null")
                     }

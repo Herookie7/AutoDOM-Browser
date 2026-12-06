@@ -91,7 +91,20 @@ test('BrowserDataStore records normal history, ignores Private/Incognito visits,
   assert.equal(siteShield.blockPopups, false);
   assert.equal(siteShield.isolateThirdParty, false);
   assert.equal(siteShield.darkMode, 'amoled');
+  assert.equal(siteShield.siteDarkMode, 'amoled');
   assert.equal(reloaded.getShieldsForOrigin('https://other.example.com/').darkMode, 'off');
+  assert.equal(reloaded.getShieldsForOrigin('https://other.example.com/').siteDarkMode, 'auto');
+
+  // App theme switches default dark mode for shell, start page, and 'auto' sites while preserving explicit per-site overrides
+  reloaded.setAppTheme('dark');
+  assert.equal(reloaded.getAppTheme(), 'dark');
+  assert.equal(reloaded.getShieldsForOrigin('https://other.example.com/').darkMode, 'dark');
+  assert.equal(reloaded.getShieldsForOrigin('https://portal.example.edu/other').darkMode, 'amoled');
+  reloaded.setShieldsForOrigin('https://portal.example.edu', { darkMode: 'auto' });
+  assert.equal(reloaded.getShieldsForOrigin('https://portal.example.edu/other').darkMode, 'dark');
+  assert.equal(reloaded.getShieldsForOrigin('https://portal.example.edu/other').siteDarkMode, 'auto');
+  reloaded.setAppTheme('off');
+  assert.equal(reloaded.getAppTheme(), 'off');
 
   reloaded.clearHistory('all');
   assert.equal(reloaded.searchHistory().length, 0);

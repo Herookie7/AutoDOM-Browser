@@ -1323,27 +1323,96 @@ async function runElectronSelfTest(ctx) {
     'Hidden element restored'
   );
 
-  // B. Force Dark / AMOLED mode toggle
+  // B. End-to-End Dark / AMOLED Mode (Webpage + Shell UI + Start Page + Per-Site Override)
   await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setDarkMode('amoled');`);
-  await waitFor(
+  const amoledMetrics = await waitFor(
     async () => {
-      const attr = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+      const pageDark = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+      const shell = await mainWindow.webContents.executeJavaScript(`
+        (() => ({
+          theme: document.documentElement.getAttribute('data-theme'),
+          bodyBg: getComputedStyle(document.body).backgroundColor,
+          headerBg: getComputedStyle(document.getElementById('chrome-header')).backgroundColor,
+          drawerBg: getComputedStyle(document.getElementById('automation-drawer')).backgroundColor,
+          menuText: document.getElementById('btn-menu-dark-mode')?.textContent || '',
+        }))()
+      `);
       const st = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
-      return attr === 'amoled' && st.activeTab?.darkMode === 'amoled';
+      if (pageDark === 'amoled' && shell.theme === 'amoled' && st.appTheme === 'amoled' && st.activeTab?.darkMode === 'amoled') {
+        return { pageDark, shell, st };
+      }
+      return null;
     },
     4000,
     50,
-    'AMOLED dark mode active'
+    'AMOLED dark mode applied to webpage and entire app shell'
   );
+  assert.equal(amoledMetrics.shell.bodyBg, 'rgb(0, 0, 0)', 'Shell body background must be pure AMOLED black');
+  assert.equal(amoledMetrics.shell.headerBg, 'rgb(0, 0, 0)', 'Shell chrome header must be pure AMOLED black');
+  assert.equal(amoledMetrics.shell.drawerBg, 'rgb(0, 0, 0)', 'Shell drawer must be pure AMOLED black');
+  assert.match(amoledMetrics.shell.menuText, /AMOLED/);
+
+  // Start Page renders natively in AMOLED without invert filter
+  const { pathToFileURL } = require('url');
+  const startFileUrl = pathToFileURL(path.join(__dirname, '../src/renderer/start.html')).href;
+  const startDarkTab = createTab(startFileUrl, true);
+  await waitFor(() => !startDarkTab.isLoading && getActiveTab().id === startDarkTab.id, 6000, 50, 'Start Page loaded in AMOLED mode');
+  const startThemeCheck = await waitFor(
+    async () => {
+      const m = await startDarkTab.view.webContents.executeJavaScript(`
+        ({
+          theme: document.documentElement.getAttribute('data-theme'),
+          darkInvert: document.documentElement.getAttribute('data-autodom-dark'),
+          bodyBg: getComputedStyle(document.body).backgroundColor,
+        })
+      `);
+      return m.theme === 'amoled' ? m : null;
+    },
+    4000,
+    50,
+    'Start Page native AMOLED theme active'
+  );
+  assert.equal(startThemeCheck.darkInvert, null, 'Start Page should use native CSS theme without invert filter');
+  assert.equal(startThemeCheck.bodyBg, 'rgb(0, 0, 0)', 'Start Page background must be pure AMOLED black');
+
+  // Switch back to uxTab, close helper start tab, test Soft Dark + per-site override keeping shell dark
+  switchTab(uxTab.id);
+  await waitFor(() => getActiveTab().id === uxTab.id, 3000, 50, 'Switched back to uxTab');
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.closeTab(${JSON.stringify(startDarkTab.id)});`);
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setDarkMode('dark');`);
+  await waitFor(
+    async () => {
+      const pageDark = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+      const shellTheme = await mainWindow.webContents.executeJavaScript(`document.documentElement.getAttribute('data-theme')`);
+      return pageDark === 'dark' && shellTheme === 'dark';
+    },
+    4000,
+    50,
+    'Soft Dark mode applied across app and webpage'
+  );
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setShields(${JSON.stringify(uxTab.url)}, { darkMode: 'off' });`);
+  await waitFor(
+    async () => {
+      const pageDark = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+      const shellTheme = await mainWindow.webContents.executeJavaScript(`document.documentElement.getAttribute('data-theme')`);
+      return pageDark === null && shellTheme === 'dark';
+    },
+    4000,
+    50,
+    'Per-site override disables page invert while preserving dark app shell'
+  );
+
+  // Restore full Light mode cleanly
   await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setDarkMode('off');`);
   await waitFor(
     async () => {
       const attr = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
-      return attr === null;
+      const shellTheme = await mainWindow.webContents.executeJavaScript(`document.documentElement.getAttribute('data-theme')`);
+      return attr === null && shellTheme === null;
     },
     3000,
     50,
-    'Force dark disabled'
+    'Force dark and app theme restored to Light'
   );
 
   // C. Swipe-to-Switch Tabs & Clean Fullscreen
