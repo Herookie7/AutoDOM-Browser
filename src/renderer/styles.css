@@ -149,6 +149,8 @@ html, body {
   font-weight: 500;
   box-shadow: var(--shadow-xs);
 }
+.tab-item.sleeping { opacity: 0.65; font-style: italic; }
+.tab-badge-pill.sleeping { background: #f1f5f9; color: #475569; }
 
 .tab-title {
   flex: 1;
@@ -497,6 +499,10 @@ html, body {
 .mobile-half-quick,
 .mobile-thumb-bar {
   display: none;
+}
+.mobile-thumb-bar {
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+  will-change: transform, opacity;
 }
 
 .save-pw-bar {

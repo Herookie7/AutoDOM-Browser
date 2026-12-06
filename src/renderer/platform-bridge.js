@@ -9,15 +9,16 @@
     const isMobile = window.innerWidth < 768;
 
     const overlayOpen = Boolean(hub && !hub.classList.contains('hidden'));
-    const top = hdr ? Math.ceil(hdr.getBoundingClientRect().height) : 0;
+    const chromeHidden = Boolean(hdr && hdr.classList.contains('chrome-hidden'));
+    const top = chromeHidden ? 0 : (hdr ? Math.ceil(hdr.getBoundingClientRect().height) : 0);
     let bottom = 0;
 
     if (isMobile) {
       const drawerVisible = drawer && !drawer.classList.contains('collapsed');
-      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden');
+      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden') && !thumbBar.classList.contains('chrome-hidden');
       if (drawerVisible) {
         bottom = Math.ceil(drawer.getBoundingClientRect().height);
-      } else if (thumbVisible) {
+      } else if (!chromeHidden && thumbVisible) {
         bottom = Math.ceil(thumbBar.getBoundingClientRect().height);
       }
     }
@@ -193,9 +194,18 @@
 
       getShields: (url) => invoke('browser:shields-get', url || ''),
       setShields: (url, patch) => invoke('browser:shields-set', { url: url || '', patch: patch || {} }),
+      setDarkMode: (mode) => invoke('browser:set-dark-mode', mode || 'off'),
+      sleepIdleTabs: () => invoke('shell:sleep-idle-tabs'),
 
       inspectPage: (opts) => invoke('autodom:inspect', opts),
       toggleXRay: (show) => invoke('autodom:toggle-xray', show),
+      toggleDistractionPicker: async (enable) => {
+        if (window.innerWidth < 768 && enable) {
+          await invoke('shell:set-drawer', { open: false });
+        }
+        return invoke('autodom:toggle-distraction-picker', Boolean(enable));
+      },
+      clearHiddenElements: () => invoke('autodom:clear-hidden-elements'),
       flashField: async (selector, frameIndex) => {
         if (window.innerWidth < 768) {
           const curSnap = lastShellState && lastShellState.drawerSnap;

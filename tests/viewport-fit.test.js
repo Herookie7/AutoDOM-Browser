@@ -5,9 +5,11 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const {
   STYLE_ID,
+  DARK_STYLE_ID,
   applyFitMobile,
   removeFitMobile,
   applyDesktopViewport,
+  applyForceDark,
 } = require('../src/core/viewport-fit');
 
 test('applyFitMobile injects non-destructive responsive CSS without altering DOM structure or selectors', () => {
@@ -155,4 +157,31 @@ test('applyFitMobile constrains oversized injected fixed floating panels cleanly
   const css = doc.getElementById(STYLE_ID).textContent;
   assert.match(css, /\[data-autodom-fit="floating-panel"\]/);
   assert.match(css, /overflow-y:\s*auto\s*!important/);
+});
+
+test('applyForceDark toggles dark and AMOLED modes while preserving media, inputs, and overlay host', () => {
+  const dom = new JSDOM('<html><head></head><body><img src="/x.png"/><input type="text"/><input type="checkbox"/></body></html>');
+  const doc = dom.window.document;
+
+  const r1 = applyForceDark(doc, 'amoled');
+  assert.equal(r1.applied, true);
+  assert.equal(r1.mode, 'amoled');
+  assert.equal(doc.documentElement.getAttribute('data-autodom-dark'), 'amoled');
+  const darkStyle = doc.getElementById(DARK_STYLE_ID);
+  assert.ok(darkStyle);
+  assert.match(darkStyle.textContent, /data-autodom-dark="amoled"[\s\S]*invert\(1\)/);
+  assert.match(darkStyle.textContent, /#__autodom-host/);
+  assert.match(darkStyle.textContent, /input\[type="checkbox"\]/);
+
+  const r2 = applyForceDark(doc, 'dark');
+  assert.equal(r2.applied, true);
+  assert.equal(r2.mode, 'dark');
+  assert.equal(doc.documentElement.getAttribute('data-autodom-dark'), 'dark');
+  assert.match(darkStyle.textContent, /data-autodom-dark="dark"[\s\S]*invert\(0\.91\)/);
+
+  const r3 = applyForceDark(doc, 'off');
+  assert.equal(r3.applied, false);
+  assert.equal(r3.mode, 'off');
+  assert.equal(doc.getElementById(DARK_STYLE_ID), null);
+  assert.equal(doc.documentElement.hasAttribute('data-autodom-dark'), false);
 });

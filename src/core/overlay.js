@@ -124,6 +124,17 @@
           background: #4f46e5;
           border-color: #6366f1;
         }
+        .xray-pill-btn.warn {
+          background: #9f1239;
+          border-color: #e11d48;
+        }
+        .zap-preview-box {
+          position: fixed;
+          border: 2px dashed #e11d48;
+          background: rgba(225, 29, 72, 0.14);
+          pointer-events: none;
+          border-radius: 5px;
+        }
         .badge {
           position: absolute;
           top: -20px;
@@ -616,6 +627,27 @@
       }, 1200);
     };
 
+    const hideBtn = doc.createElement('button');
+    hideBtn.type = 'button';
+    hideBtn.className = 'xray-pill-btn warn';
+    hideBtn.textContent = 'Hide';
+    hideBtn.title = 'Hide this element in session';
+    hideBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (item.selector) {
+        if (typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('hideElement', { selector: item.selector, label: item.label || '' });
+        }
+        applyHiddenSelectors([item.selector], doc, true);
+      }
+      pillLayer.innerHTML = '';
+      const xrayLayer = shadow.getElementById('xray-layer');
+      if (xrayLayer) {
+        xrayLayer.querySelectorAll('.is-selected').forEach((n) => n.classList.remove('is-selected'));
+      }
+    };
+
     const closeBtn = doc.createElement('button');
     closeBtn.type = 'button';
     closeBtn.className = 'xray-pill-btn';
@@ -631,7 +663,7 @@
       }
     };
 
-    actions.append(copyBtn, closeBtn);
+    actions.append(copyBtn, hideBtn, closeBtn);
     pill.append(info, actions);
 
     // Position cleanly below or above tapped target without overflowing viewport or colliding with header/footer
@@ -1108,6 +1140,7 @@
   }
 
   function renderChromeControlPill({ immersive = false, autoHidden = false } = {}, doc = document) {
+    if (doc) doc.__autodomSuppressChromeScrollUntil = Date.now() + 450;
     if (!immersive && !autoHidden) {
       clearLayer('immersive-layer', doc);
       return;
@@ -1205,7 +1238,7 @@
       const y = getScrollPos(e && e.target);
       if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
       scrollSaveTimer = setTimeout(emitScrollPos, 350);
-      if (Date.now() < resizeLockUntil && y > 12) {
+      if (Date.now() < Math.max(resizeLockUntil, (doc && doc.__autodomSuppressChromeScrollUntil) || 0) && y > 12) {
         lastY = y;
         return;
       }
@@ -1292,12 +1325,247 @@
     return cleanup;
   }
 
+  const HIDDEN_STYLE_ID = '__autodom-hidden-elements';
+
+  function cssEscapeIdent(str) {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+      return CSS.escape(String(str));
+    }
+    return String(str).replace(/([^a-zA-Z0-9_-])/g, '\\$1');
+  }
+
+  function generateStableSelector(el, doc = document) {
+    if (!el || el.nodeType !== 1) return '';
+    const tag = (el.tagName || '').toLowerCase();
+    if (!tag || tag === 'html' || tag === 'body') return '';
+    if (el.id) {
+      const idSel = `#${cssEscapeIdent(el.id)}`;
+      try {
+        if (doc.querySelectorAll(idSel).length === 1) return idSel;
+      } catch {
+        // ignore invalid id selector
+      }
+    }
+    const parts = [];
+    let cur = el;
+    let depth = 0;
+    while (cur && cur.nodeType === 1 && depth < 5) {
+      const t = (cur.tagName || '').toLowerCase();
+      if (!t || t === 'html' || t === 'body') break;
+      if (cur !== el && cur.id) {
+        const aid = `#${cssEscapeIdent(cur.id)}`;
+        try {
+          if (doc.querySelectorAll(aid).length === 1) {
+            parts.unshift(aid);
+            break;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      let seg = t;
+      const clsList = Array.from(cur.classList || [])
+        .filter((c) => c && !/^(active|hover|focus|selected|open|show|hidden|ng-|css-)/i.test(c))
+        .slice(0, 2);
+      if (clsList.length) {
+        seg += clsList.map((c) => `.${cssEscapeIdent(c)}`).join('');
+      }
+      const parent = cur.parentElement;
+      if (parent) {
+        const sameTagSiblings = Array.from(parent.children).filter(
+          (child) => child.tagName && child.tagName.toLowerCase() === t
+        );
+        if (sameTagSiblings.length > 1) {
+          const idx = sameTagSiblings.indexOf(cur) + 1;
+          seg += `:nth-of-type(${idx})`;
+        }
+      }
+      parts.unshift(seg);
+      cur = cur.parentElement;
+      depth += 1;
+    }
+    return parts.join(' > ');
+  }
+
+  function applyHiddenSelectors(selectors = [], doc = document, append = false) {
+    if (!doc || !doc.documentElement) return [];
+    const current = append && Array.isArray(doc.__autodomHiddenSelectors)
+      ? [...doc.__autodomHiddenSelectors]
+      : [];
+    const merged = [];
+    const seen = new Set();
+    for (const s of [...current, ...(selectors || [])]) {
+      const clean = String(s || '').trim();
+      if (!clean || clean === 'html' || clean === 'body' || seen.has(clean)) continue;
+      try {
+        doc.querySelectorAll(clean);
+        seen.add(clean);
+        merged.push(clean);
+      } catch {
+        // skip invalid selector
+      }
+    }
+    doc.__autodomHiddenSelectors = merged;
+    let style = doc.getElementById(HIDDEN_STYLE_ID);
+    if (!merged.length) {
+      if (style) style.remove();
+    } else {
+      if (!style) {
+        style = doc.createElement('style');
+        style.id = HIDDEN_STYLE_ID;
+        style.setAttribute('data-autodom-ui', 'true');
+        (doc.head || doc.documentElement).appendChild(style);
+      }
+      style.textContent = `${merged.join(', ')} { display: none !important; visibility: hidden !important; }`;
+    }
+    syncFixedInsets(doc);
+    return merged;
+  }
+
+  function clearHiddenElements(doc = document) {
+    if (!doc) return [];
+    doc.__autodomHiddenSelectors = [];
+    const style = doc.getElementById(HIDDEN_STYLE_ID);
+    if (style) style.remove();
+    syncFixedInsets(doc);
+    return [];
+  }
+
+  function disableDistractionPicker(doc = document) {
+    if (!doc) return;
+    if (doc.__autodomZapCleanup) {
+      doc.__autodomZapCleanup();
+      doc.__autodomZapCleanup = null;
+    }
+    const host = doc.getElementById(HOST_ID);
+    if (host && host.shadowRoot) {
+      const xrayLayer = host.shadowRoot.getElementById('xray-layer');
+      const pillLayer = host.shadowRoot.getElementById('xray-pill-layer');
+      if (xrayLayer) xrayLayer.querySelectorAll('.zap-preview-box').forEach((n) => n.remove());
+      if (pillLayer) pillLayer.innerHTML = '';
+    }
+  }
+
+  function enableDistractionPicker(doc = document) {
+    disableDistractionPicker(doc);
+    const shadow = ensureHost(doc);
+    const xrayLayer = shadow.getElementById('xray-layer');
+    const pillLayer = shadow.getElementById('xray-pill-layer');
+    if (!xrayLayer || !pillLayer) return () => {};
+
+    const renderPickerBar = () => {
+      const count = Array.isArray(doc.__autodomHiddenSelectors) ? doc.__autodomHiddenSelectors.length : 0;
+      pillLayer.innerHTML = '';
+      const bar = doc.createElement('div');
+      bar.id = 'zap-picker-bar';
+      bar.className = 'xray-tap-pill';
+      bar.style.top = '12px';
+
+      const info = doc.createElement('div');
+      info.className = 'xray-pill-info';
+      const lbl = doc.createElement('div');
+      lbl.className = 'xray-pill-label';
+      lbl.textContent = count > 0 ? `Tap to hide element (${count} hidden)` : 'Tap any banner or overlay to hide';
+      info.appendChild(lbl);
+
+      const actions = doc.createElement('div');
+      actions.className = 'xray-pill-actions';
+
+      if (count > 0) {
+        const restoreBtn = doc.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'xray-pill-btn';
+        restoreBtn.textContent = 'Restore';
+        restoreBtn.onclick = (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          clearHiddenElements(doc);
+          if (typeof globalThis.__autodomHudCallback === 'function') {
+            globalThis.__autodomHudCallback('clearHiddenElements', {});
+          }
+          renderPickerBar();
+        };
+        actions.appendChild(restoreBtn);
+      }
+
+      const doneBtn = doc.createElement('button');
+      doneBtn.type = 'button';
+      doneBtn.className = 'xray-pill-btn primary';
+      doneBtn.textContent = 'Done';
+      doneBtn.onclick = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        disableDistractionPicker(doc);
+        if (typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('distractionPickerClosed', {});
+        }
+      };
+      actions.appendChild(doneBtn);
+      bar.append(info, actions);
+      pillLayer.appendChild(bar);
+    };
+
+    const previewTarget = (target) => {
+      xrayLayer.querySelectorAll('.zap-preview-box').forEach((n) => n.remove());
+      if (!target || target.nodeType !== 1 || target.id === HOST_ID) return;
+      if (target.closest && target.closest('#' + HOST_ID + ', [data-autodom-ui="true"]')) return;
+      const tag = (target.tagName || '').toLowerCase();
+      if (tag === 'html' || tag === 'body') return;
+      const r = target.getBoundingClientRect();
+      if (!r || r.width <= 0 || r.height <= 0) return;
+      const box = doc.createElement('div');
+      box.className = 'zap-preview-box';
+      box.style.left = `${r.left}px`;
+      box.style.top = `${r.top}px`;
+      box.style.width = `${r.width}px`;
+      box.style.height = `${r.height}px`;
+      xrayLayer.appendChild(box);
+    };
+
+    const onMove = (e) => previewTarget(e.target);
+    const onClick = (e) => {
+      const target = e.target;
+      if (!target || target.nodeType !== 1) return;
+      if (target.id === HOST_ID || (target.closest && target.closest('#' + HOST_ID))) return;
+      const tag = (target.tagName || '').toLowerCase();
+      if (tag === 'html' || tag === 'body') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const sel = generateStableSelector(target, doc);
+      if (sel) {
+        applyHiddenSelectors([sel], doc, true);
+        xrayLayer.querySelectorAll('.zap-preview-box').forEach((n) => n.remove());
+        if (typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('hideElement', { selector: sel, label: tag });
+        }
+        renderPickerBar();
+      }
+    };
+
+    renderPickerBar();
+    doc.addEventListener('mouseover', onMove, true);
+    doc.addEventListener('click', onClick, true);
+
+    const cleanup = () => {
+      doc.removeEventListener('mouseover', onMove, true);
+      doc.removeEventListener('click', onClick, true);
+    };
+    doc.__autodomZapCleanup = cleanup;
+    return cleanup;
+  }
+
   return {
     HOST_ID,
+    HIDDEN_STYLE_ID,
     ensureHost,
     clearLayer,
     detectInjectedUiRegions,
     syncFixedInsets,
+    generateStableSelector,
+    applyHiddenSelectors,
+    clearHiddenElements,
+    enableDistractionPicker,
+    disableDistractionPicker,
     renderXRay,
     renderDryRun,
     renderHud,

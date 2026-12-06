@@ -66,6 +66,7 @@
     btnMenuBookmark: document.getElementById('btn-menu-bookmark'),
     btnMenuFind: document.getElementById('btn-menu-find'),
     btnMenuImmersive: document.getElementById('btn-menu-immersive'),
+    btnMenuDarkMode: document.getElementById('btn-menu-dark-mode'),
     btnMenuNewTab: document.getElementById('btn-menu-new-tab'),
     btnMenuPrivateTab: document.getElementById('btn-menu-private-tab'),
     btnMenuReopenTab: document.getElementById('btn-menu-reopen-tab'),
@@ -80,6 +81,7 @@
     btnHubNewTab: document.getElementById('btn-hub-new-tab'),
     btnHubNewPrivate: document.getElementById('btn-hub-new-private'),
     btnHubReopenTab: document.getElementById('btn-hub-reopen-tab'),
+    btnHubSleepTabs: document.getElementById('btn-hub-sleep-tabs'),
     closedTabsCount: document.getElementById('closed-tabs-count'),
     hubTabsList: document.getElementById('hub-tabs-list'),
 
@@ -115,6 +117,10 @@
     chkShieldAds: document.getElementById('chk-shield-ads'),
     chkShieldPopups: document.getElementById('chk-shield-popups'),
     chkShieldCookies: document.getElementById('chk-shield-cookies'),
+    darkModeBtns: Array.from(document.querySelectorAll('.dark-mode-btn')),
+    btnShieldZap: document.getElementById('btn-shield-zap'),
+    btnShieldUnhide: document.getElementById('btn-shield-unhide'),
+    shieldHiddenCount: document.getElementById('shield-hidden-count'),
     shieldSessionBadge: document.getElementById('shield-session-badge'),
     btnShieldOpenPrivate: document.getElementById('btn-shield-open-private'),
     drawer: document.getElementById('automation-drawer'),
@@ -159,6 +165,9 @@
     statFrames: document.getElementById('stat-frames'),
     btnCopyPrompt: document.getElementById('btn-copy-prompt'),
     btnCopyJson: document.getElementById('btn-copy-json'),
+    btnZapElement: document.getElementById('btn-zap-element'),
+    btnUnhideElements: document.getElementById('btn-unhide-elements'),
+    hiddenElementsCount: document.getElementById('hidden-elements-count'),
     tablesList: document.getElementById('tables-list'),
     fieldsList: document.getElementById('fields-list'),
     fieldsCountBadge: document.getElementById('fields-count-badge'),
@@ -881,6 +890,13 @@ for (const row of autodom.data) {
     const popBlocked = shellState?.activeTab?.blockedPopupsCount || 0;
     els.shieldBlockedStats.textContent = `${blocked} trackers · ${popBlocked} pop-ups`;
     const activeTab = shellState?.activeTab;
+    const dm = activeTab?.darkMode || s.darkMode || 'off';
+    for (const btn of els.darkModeBtns) {
+      btn.classList.toggle('active', (btn.dataset.darkMode || 'off') === dm);
+    }
+    const hiddenCnt = Number(activeTab?.hiddenCount) || 0;
+    if (els.shieldHiddenCount) els.shieldHiddenCount.textContent = String(hiddenCnt);
+    if (els.btnShieldUnhide) els.btnShieldUnhide.classList.toggle('hidden', hiddenCnt <= 0);
     if (activeTab?.isPrivate) {
       els.shieldSessionBadge.textContent = 'Private / Incognito';
       els.shieldSessionBadge.className = 'tab-badge-pill private';
@@ -896,14 +912,18 @@ for (const row of autodom.data) {
     if (els.closedTabsCount) els.closedTabsCount.textContent = String(state.closedTabsCount || 0);
     if (els.btnReopenClosedTop) els.btnReopenClosedTop.disabled = !(state.closedTabsCount > 0);
     if (els.btnHubReopenTab) els.btnHubReopenTab.disabled = !(state.closedTabsCount > 0);
+    if (els.btnHubSleepTabs) {
+      const canSleepAny = tabArr.some((t) => t.id !== state.activeTabId && !t.isSleeping);
+      els.btnHubSleepTabs.disabled = !canSleepAny;
+    }
 
     els.tabsList.innerHTML = '';
     if (els.hubTabsList) els.hubTabsList.innerHTML = '';
 
     for (const t of tabArr) {
       const div = document.createElement('div');
-      div.className = `tab-item ${t.id === state.activeTabId ? 'active' : ''}`;
-      const prefix = t.isPrivate ? '🕵 ' : '';
+      div.className = `tab-item ${t.id === state.activeTabId ? 'active' : ''}${t.isSleeping ? ' sleeping' : ''}`;
+      const prefix = `${t.isPrivate ? '🕵 ' : ''}${t.isSleeping ? '💤 ' : ''}`;
       const tabDisplayTitle = isInternalStartPage(t.url) && (!t.title || t.title === t.url) ? 'Start Page' : (t.title || t.url || 'New Tab');
       div.innerHTML = `
         ${t.hasActiveJob ? '<span class="tab-dot" title="Active job"></span>' : ''}
@@ -926,12 +946,14 @@ for (const row of autodom.data) {
         const pillHtml = t.isPrivate
           ? '<span class="tab-badge-pill private">Private</span>'
           : '<span class="tab-badge-pill">Standard</span>';
+        const sleepPill = t.isSleeping ? '<span class="tab-badge-pill sleeping">Sleeping</span>' : '';
         const subUrl = isInternalStartPage(t.url) ? 'Start Page' : formatCleanHost(t.url) || t.url || '';
         card.innerHTML = `
           <div class="item-top">
             <span class="item-title">${escapeHtml(tabDisplayTitle)}</span>
             <div class="btn-row-tight">
               ${t.hasActiveJob ? '<span class="type-tag req">AutoDOM Active</span>' : ''}
+              ${sleepPill}
               ${pillHtml}
             </div>
           </div>
@@ -1432,6 +1454,14 @@ for (const row of autodom.data) {
       if (els.btnMenuBookmark) {
         els.btnMenuBookmark.textContent = state.activeTab.isBookmarked ? 'Bookmarked ★' : 'Bookmark Page';
       }
+      const hiddenCount = Number(state.activeTab.hiddenCount) || 0;
+      if (els.hiddenElementsCount) els.hiddenElementsCount.textContent = String(hiddenCount);
+      if (els.btnUnhideElements) els.btnUnhideElements.classList.toggle('hidden', hiddenCount <= 0);
+      const dm = state.activeTab.darkMode || 'off';
+      if (els.btnMenuDarkMode) {
+        els.btnMenuDarkMode.textContent = dm === 'amoled' ? 'Dark Mode: AMOLED' : dm === 'dark' ? 'Dark Mode: On' : 'Dark Mode: Off';
+        els.btnMenuDarkMode.classList.toggle('is-active', dm !== 'off');
+      }
       els.passwordsDot.classList.toggle(
         'hidden',
         !(state.activeTab.siteCredentialsCount > 0 || state.pendingSaveCredential)
@@ -1738,6 +1768,13 @@ for (const row of autodom.data) {
   }
   const toggleImmersiveAction = async () => {
     if (!api.setImmersive) return;
+    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+      document.activeElement.blur();
+    }
+    if (els.findBar && !els.findBar.classList.contains('hidden')) {
+      els.findBar.classList.add('hidden');
+      if (api.stopFindInPage) api.stopFindInPage();
+    }
     closeHub();
     const next = !shellState?.immersiveMode;
     await api.setImmersive(next);
@@ -1745,6 +1782,55 @@ for (const row of autodom.data) {
   if (els.btnImmersive) {
     els.btnImmersive.addEventListener('click', toggleImmersiveAction);
   }
+
+  // Swipe-to-Switch Tabs on Top URL/Header Bar & Bottom Thumb Bar
+  let suppressSwipeClickUntil = 0;
+  function cycleActiveTabByDelta(delta) {
+    const tabArr = shellState?.tabs || [];
+    if (tabArr.length < 2) return false;
+    const curIdx = tabArr.findIndex((t) => t.id === shellState.activeTabId);
+    const start = curIdx >= 0 ? curIdx : 0;
+    const nextIdx = (start + delta + tabArr.length) % tabArr.length;
+    const nextTab = tabArr[nextIdx];
+    if (!nextTab) return false;
+    api.switchTab(nextTab.id);
+    const title = isInternalStartPage(nextTab.url) ? 'Start Page' : (nextTab.title || formatCleanHost(nextTab.url) || 'Tab');
+    showToast(`Tab ${nextIdx + 1}/${tabArr.length}: ${title}`);
+    return true;
+  }
+
+  function bindHorizontalTabSwipe(el) {
+    if (!el) return;
+    let startX = 0;
+    let startY = 0;
+    let tracking = false;
+    el.addEventListener('touchstart', (e) => {
+      if (!e.touches || e.touches.length !== 1) return;
+      if (e.target && e.target.closest && e.target.closest('#tabs-list')) return;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      tracking = true;
+    }, { passive: true });
+    el.addEventListener('touchend', (e) => {
+      if (!tracking || !e.changedTouches || !e.changedTouches.length) return;
+      tracking = false;
+      const dx = e.changedTouches[0].clientX - startX;
+      const dy = e.changedTouches[0].clientY - startY;
+      if (Math.abs(dx) >= 48 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+        if (cycleActiveTabByDelta(dx < 0 ? 1 : -1)) {
+          suppressSwipeClickUntil = Date.now() + 320;
+        }
+      }
+    }, { passive: true });
+    el.addEventListener('click', (e) => {
+      if (Date.now() < suppressSwipeClickUntil) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    }, true);
+  }
+  bindHorizontalTabSwipe(els.chromeHeader);
+  bindHorizontalTabSwipe(els.mobileThumbBar);
   if (els.btnBookmarkStar) {
     els.btnBookmarkStar.addEventListener('click', async () => {
       if (!api.toggleBookmark || !shellState?.activeTab?.url) return;
@@ -2125,6 +2211,14 @@ for (const row of autodom.data) {
   if (els.btnMenuImmersive) {
     els.btnMenuImmersive.addEventListener('click', toggleImmersiveAction);
   }
+  if (els.btnMenuDarkMode) {
+    els.btnMenuDarkMode.addEventListener('click', async () => {
+      const cur = shellState?.activeTab?.darkMode || 'off';
+      const next = cur === 'off' ? 'dark' : cur === 'dark' ? 'amoled' : 'off';
+      if (api.setDarkMode) await api.setDarkMode(next);
+      showToast(next === 'amoled' ? 'AMOLED Dark Mode enabled' : next === 'dark' ? 'Force Dark Mode enabled' : 'Dark Mode off');
+    });
+  }
   if (els.btnMenuNewTab) {
     els.btnMenuNewTab.addEventListener('click', () => {
       closeHub();
@@ -2175,6 +2269,47 @@ for (const row of autodom.data) {
       if (api.reopenClosedTab) api.reopenClosedTab();
     });
   }
+  if (els.btnHubSleepTabs) {
+    els.btnHubSleepTabs.addEventListener('click', async () => {
+      if (!api.sleepIdleTabs) return;
+      const slept = await api.sleepIdleTabs();
+      const count = Array.isArray(slept) ? slept.length : Number(slept) || 0;
+      showToast(count > 0 ? `Hibernated ${count} idle tab(s)` : 'No idle background tabs to sleep');
+    });
+  }
+
+  for (const btn of els.darkModeBtns) {
+    btn.addEventListener('click', async () => {
+      const mode = btn.dataset.darkMode || 'off';
+      if (api.setDarkMode) {
+        await api.setDarkMode(mode);
+      } else if (api.setShields) {
+        await api.setShields(shellState?.activeTab?.url || '', { darkMode: mode });
+      }
+      await refreshShields();
+      showToast(mode === 'amoled' ? 'AMOLED Dark Mode enabled' : mode === 'dark' ? 'Force Dark Mode enabled' : 'Dark Mode off');
+    });
+  }
+
+  const startZapMode = async () => {
+    closeHub();
+    if (window.innerWidth < 768) {
+      await setDrawerSnap(currentSheetSnap || 'half', false);
+    }
+    if (api.toggleDistractionPicker) {
+      await api.toggleDistractionPicker(true);
+      showToast('Tap any distracting banner to hide it');
+    }
+  };
+  const restoreHiddenEls = async () => {
+    if (!api.clearHiddenElements) return;
+    await api.clearHiddenElements();
+    showToast('Restored hidden page elements');
+  };
+  if (els.btnZapElement) els.btnZapElement.addEventListener('click', startZapMode);
+  if (els.btnShieldZap) els.btnShieldZap.addEventListener('click', startZapMode);
+  if (els.btnUnhideElements) els.btnUnhideElements.addEventListener('click', restoreHiddenEls);
+  if (els.btnShieldUnhide) els.btnShieldUnhide.addEventListener('click', restoreHiddenEls);
 
   if (els.btnBmSave) {
     els.btnBmSave.addEventListener('click', async () => {

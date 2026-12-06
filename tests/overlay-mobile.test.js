@@ -5,8 +5,13 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const {
   HOST_ID,
+  HIDDEN_STYLE_ID,
   detectInjectedUiRegions,
   syncFixedInsets,
+  applyHiddenSelectors,
+  clearHiddenElements,
+  enableDistractionPicker,
+  disableDistractionPicker,
   renderXRay,
   renderHud,
   renderChromeControlPill,
@@ -151,6 +156,7 @@ test('renderChromeControlPill renders <=44px exit pill and attachScrollChromeWat
 
     // Scroll watcher emits hidden:true when scrolled down past threshold and hidden:false on scroll up
     const cleanup = attachScrollChromeWatcher(doc);
+    doc.__autodomSuppressChromeScrollUntil = 0; // simulate post-pill settle period
     let currentY = 0;
     Object.defineProperty(dom.window, 'scrollY', {
       get: () => currentY,
@@ -249,4 +255,83 @@ test('detectInjectedUiRegions adapts HUD and pill offsets cleanly around injecte
   const host = doc.getElementById(HOST_ID);
   assert.equal(host.style.getPropertyValue('--autodom-page-footer-h'), `${region.footerH}px`);
   assert.equal(host.style.getPropertyValue('--autodom-injected-right'), `${region.injectedRightW}px`);
+});
+
+test('distraction hiding works from X-Ray pill & clean picker, restores cleanly, and suppresses chrome toggle jitter', () => {
+  const dom = new JSDOM(`
+    <html>
+      <body style="height:2000px">
+        <div id="annoying-banner" class="promo-overlay">Subscribe Now</div>
+        <form><input id="marks-box" type="text" /></form>
+      </body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  Object.defineProperty(dom.window, 'innerWidth', { value: 360, configurable: true });
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+  doc.getElementById('annoying-banner').getBoundingClientRect = () => ({ left: 0, top: 0, right: 360, bottom: 90, width: 360, height: 90 });
+
+  const callbacks = [];
+  globalThis.__autodomHudCallback = (action, payload) => callbacks.push({ action, payload });
+
+  try {
+    // 1. X-Ray pill Hide button emits hideElement and injects display:none style
+    renderXRay(
+      [{ index: 1, label: 'Marks', type: 'text', kind: 'input', selector: '#marks-box', rect: { x: 20, y: 120, width: 120, height: 32 } }],
+      [],
+      doc
+    );
+    const shadow = doc.getElementById(HOST_ID).shadowRoot;
+    shadow.querySelector('.xray-box[data-selector="#marks-box"]').click();
+    const hideBtn = shadow.querySelector('#xray-selection-pill .xray-pill-btn.warn');
+    assert.ok(hideBtn);
+    hideBtn.click();
+    assert.equal(callbacks.at(-1).action, 'hideElement');
+    assert.equal(callbacks.at(-1).payload.selector, '#marks-box');
+    const styleEl = doc.getElementById(HIDDEN_STYLE_ID);
+    assert.ok(styleEl);
+    assert.match(styleEl.textContent, /display:\s*none\s*!important/);
+
+    // 2. Restore clears injected hidden rules
+    clearHiddenElements(doc);
+    assert.equal(doc.getElementById(HIDDEN_STYLE_ID), null);
+
+    // 3. Distraction Picker lets user tap blocking overlay to hide, Restore, and Done
+    const cleanupZap = enableDistractionPicker(doc);
+    assert.ok(shadow.getElementById('zap-picker-bar'));
+    doc.getElementById('annoying-banner').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true }));
+    assert.equal(callbacks.at(-1).action, 'hideElement');
+    assert.equal(callbacks.at(-1).payload.selector, '#annoying-banner');
+    assert.ok(doc.getElementById(HIDDEN_STYLE_ID));
+
+    const restoreBtn = Array.from(shadow.querySelectorAll('#zap-picker-bar button')).find((b) => b.textContent === 'Restore');
+    assert.ok(restoreBtn);
+    restoreBtn.click();
+    assert.equal(callbacks.at(-1).action, 'clearHiddenElements');
+    assert.equal(doc.getElementById(HIDDEN_STYLE_ID), null);
+
+    const doneBtn = Array.from(shadow.querySelectorAll('#zap-picker-bar button')).find((b) => b.textContent === 'Done');
+    assert.ok(doneBtn);
+    doneBtn.click();
+    assert.equal(callbacks.at(-1).action, 'distractionPickerClosed');
+    disableDistractionPicker(doc);
+    cleanupZap();
+
+    // 4. applyHiddenSelectors deduplicates cleanly
+    const merged = applyHiddenSelectors(['#a', '#b', '#a'], doc, false);
+    assert.deepEqual(merged, ['#a', '#b']);
+
+    // 5. renderChromeControlPill suppresses immediate scroll events so fullscreen transition never jitters
+    callbacks.length = 0;
+    let curY = 250;
+    Object.defineProperty(dom.window, 'scrollY', { get: () => curY, configurable: true });
+    const cleanupScroll = attachScrollChromeWatcher(doc);
+    renderChromeControlPill({ immersive: true }, doc);
+    curY = 180;
+    dom.window.dispatchEvent(new dom.window.Event('scroll'));
+    assert.equal(callbacks.filter((e) => e.action === 'scrollChrome').length, 0);
+    cleanupScroll();
+  } finally {
+    delete globalThis.__autodomHudCallback;
+  }
 });

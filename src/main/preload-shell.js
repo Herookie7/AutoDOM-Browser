@@ -54,9 +54,13 @@ contextBridge.exposeInMainWorld('autodomShell', {
 
   getShields: (url) => ipcRenderer.invoke('browser:shields-get', url),
   setShields: (url, patch) => ipcRenderer.invoke('browser:shields-set', url, patch),
+  setDarkMode: (mode) => ipcRenderer.invoke('browser:set-dark-mode', mode),
+  sleepIdleTabs: () => ipcRenderer.invoke('shell:sleep-idle-tabs'),
 
   inspectPage: (opts) => ipcRenderer.invoke('autodom:inspect', opts),
   toggleXRay: (show) => ipcRenderer.invoke('autodom:toggle-xray', show),
+  toggleDistractionPicker: (enable) => ipcRenderer.invoke('autodom:toggle-distraction-picker', enable),
+  clearHiddenElements: () => ipcRenderer.invoke('autodom:clear-hidden-elements'),
   flashField: (selector, frameIndex) => ipcRenderer.invoke('autodom:flash-field', { selector, frameIndex }),
   buildPrompt: (opts) => ipcRenderer.invoke('autodom:build-prompt', opts),
   copyText: (text) => ipcRenderer.invoke('autodom:copy-text', text),

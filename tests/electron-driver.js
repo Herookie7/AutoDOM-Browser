@@ -19,6 +19,11 @@ async function runElectronSelfTest(ctx) {
     app,
     mainWindow,
     getActiveTab,
+    getTabById,
+    sleepTab,
+    sleepIdleTabs,
+    wakeTab,
+    switchTab,
     demoServer,
     jobStore,
     recipeStore,
@@ -1265,6 +1270,153 @@ async function runElectronSelfTest(ctx) {
   const savedSessJson = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
   assert.ok(Array.isArray(savedSessJson.tabs) && savedSessJson.tabs.length >= 1);
   assert.equal(savedSessJson.tabs.some((t) => String(t.url).includes('incognito_check')), false, 'Private tab must never be persisted to session');
+
+  console.log('[E2E] 15. Verifying Hide Distracting Element, Force Dark/AMOLED, Swipe Tab Switch, Clean Fullscreen & Tab Sleep Checkpoint Safety...');
+  const uxTab = createTab(`${demoServer.baseUrl}/portal/marks`, true);
+  await waitFor(() => !uxTab.isLoading && uxTab.url.includes('/portal/marks'), 10000, 80, 'uxTab loaded');
+
+  // A. Hide Distracting Element + Reload persistence + Restore
+  await uxTab.view.webContents.executeJavaScript(`
+    (() => {
+      const b = document.createElement('div');
+      b.id = 'e2e-annoying-overlay';
+      b.style.cssText = 'position:fixed;top:0;left:0;right:0;height:80px;background:#f00;z-index:5000;';
+      b.textContent = 'Blocking Promo Banner';
+      document.body.appendChild(b);
+      return true;
+    })();
+  `);
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.toggleDistractionPicker(true);`);
+  await waitFor(
+    () =>
+      uxTab.view.webContents.executeJavaScript(
+        `Boolean(document.getElementById('__autodom-host')?.shadowRoot?.getElementById('zap-picker-bar'))`
+      ),
+    4000,
+    50,
+    'Distraction Picker rendered'
+  );
+  await uxTab.view.webContents.executeJavaScript(`
+    document.getElementById('e2e-annoying-overlay').dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    document.getElementById('__autodom-host').shadowRoot.querySelector('#zap-picker-bar .xray-pill-btn.primary').click();
+  `);
+  await waitFor(
+    async () => {
+      const disp = await uxTab.view.webContents.executeJavaScript(`getComputedStyle(document.getElementById('e2e-annoying-overlay')).display`);
+      const st = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
+      return disp === 'none' && (st.activeTab?.hiddenCount || 0) >= 1;
+    },
+    4000,
+    50,
+    'Element hidden in session'
+  );
+  // Restore clears hidden selectors cleanly
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.clearHiddenElements();`);
+  await waitFor(
+    async () => {
+      const disp = await uxTab.view.webContents.executeJavaScript(`getComputedStyle(document.getElementById('e2e-annoying-overlay')).display`);
+      const st = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
+      return disp !== 'none' && (st.activeTab?.hiddenCount || 0) === 0;
+    },
+    4000,
+    50,
+    'Hidden element restored'
+  );
+
+  // B. Force Dark / AMOLED mode toggle
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setDarkMode('amoled');`);
+  await waitFor(
+    async () => {
+      const attr = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+      const st = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
+      return attr === 'amoled' && st.activeTab?.darkMode === 'amoled';
+    },
+    4000,
+    50,
+    'AMOLED dark mode active'
+  );
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setDarkMode('off');`);
+  await waitFor(
+    async () => {
+      const attr = await uxTab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+      return attr === null;
+    },
+    3000,
+    50,
+    'Force dark disabled'
+  );
+
+  // C. Swipe-to-Switch Tabs & Clean Fullscreen
+  const secondTab = createTab(`${demoServer.baseUrl}/`, true);
+  await waitFor(() => !secondTab.isLoading && getActiveTab().id === secondTab.id, 6000, 50, 'secondTab active');
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const bar = document.getElementById('chrome-header');
+      const startTouch = new Touch({ identifier: 1, target: bar, clientX: 40, clientY: 20 });
+      const endTouch = new Touch({ identifier: 1, target: bar, clientX: 190, clientY: 22 });
+      bar.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, cancelable: true, changedTouches: [startTouch], touches: [startTouch] }));
+      bar.dispatchEvent(new TouchEvent('touchend', { bubbles: true, cancelable: true, changedTouches: [endTouch], touches: [] }));
+    })();
+  `);
+  await waitFor(() => getActiveTab().id === uxTab.id, 4000, 50, 'Swipe right switched to previous tab');
+  await new Promise((r) => setTimeout(r, 360));
+
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-immersive').click();`);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`document.getElementById('chrome-header').classList.contains('chrome-hidden')`),
+    4000,
+    50,
+    'Immersive fullscreen hid chrome cleanly'
+  );
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.setImmersive(false);`);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`!document.getElementById('chrome-header').classList.contains('chrome-hidden')`),
+    4000,
+    50,
+    'Exited immersive cleanly'
+  );
+
+  // D. Tab Sleep & Checkpoint Safety
+  const guardedJob = jobStore.createJob({
+    tabId: uxTab.id,
+    url: uxTab.url,
+    scopeMode: 'exact',
+    script: 'await autodom.log("cp");',
+    persistent: true,
+  });
+  uxTab.activeJobId = guardedJob.id;
+  jobStore.markCompleted(guardedJob.id, 'CS101', { row: 1 });
+  jobStore.setStatus(guardedJob.id, 'running', { active: true, currentStep: 'Running batch' });
+
+  // Switch away while uxTab has active running job -> MUST NOT sleep
+  switchTab(secondTab.id);
+  const blockedSleep = sleepTab(uxTab.id);
+  assert.equal(blockedSleep, false, 'Background tab with running job MUST NOT sleep');
+  assert.equal(getTabById(uxTab.id).isSleeping, false);
+
+  // Pause job at checkpoint -> idle background tab CAN sleep without losing checkpoint, and wakes cleanly
+  jobStore.setStatus(guardedJob.id, 'paused', { active: true, currentStep: 'Paused at checkpoint' });
+  const sleptIds = sleepIdleTabs(0);
+  assert.ok(Array.isArray(sleptIds) && sleptIds.includes(uxTab.id), 'Idle background tab with paused checkpoint should sleep');
+  assert.equal(getTabById(uxTab.id).isSleeping, true);
+  assert.equal(getTabById(uxTab.id).view, null);
+  const cpBeforeWake = jobStore.getJob(guardedJob.id);
+  assert.equal(cpBeforeWake.status, 'paused');
+  assert.deepEqual(cpBeforeWake.completedKeys, ['CS101']);
+
+  // Switching back to uxTab wakes it cleanly with checkpoint intact
+  switchTab(uxTab.id);
+  await waitFor(
+    () => {
+      const t = getTabById(uxTab.id);
+      return t && !t.isSleeping && t.view !== null && !t.isLoading;
+    },
+    10000,
+    80,
+    'Sleeping tab woke on switch'
+  );
+  assert.equal(getTabById(uxTab.id).activeJobId, guardedJob.id);
+  assert.deepEqual(jobStore.getJob(guardedJob.id).completedKeys, ['CS101']);
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 

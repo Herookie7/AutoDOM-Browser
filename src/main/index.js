@@ -53,6 +53,8 @@ let chromeAutoHidden = false;
 
 const IS_E2E_MODE = process.env.AUTODOM_E2E === '1';
 const START_PAGE_URL = pathToFileURL(path.join(__dirname, '../renderer/start.html')).href;
+const IDLE_TAB_SLEEP_MS = 10 * 60 * 1000;
+let tabSleepTimer = null;
 
 let mainWindow = null;
 let demoServer = null;
@@ -132,6 +134,13 @@ function sendToShell(channel, payload) {
   }
 }
 
+function getTabDarkMode(tab) {
+  if (!tab) return 'off';
+  if (tab.isPrivate) return tab.privateDarkMode || 'off';
+  const sh = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
+  return (sh && sh.darkMode) || 'off';
+}
+
 function getShellState() {
   const activeTab = activeTabId ? tabs.get(activeTabId) : null;
   const tabSummaries = tabOrder
@@ -141,11 +150,12 @@ function getShellState() {
       id: t.id,
       title: t.title || 'New Tab',
       url: t.url || '',
-      isLoading: t.isLoading,
+      isLoading: Boolean(t.isLoading),
+      isSleeping: Boolean(t.isSleeping),
       desktopMode: t.desktopMode,
       isPrivate: Boolean(t.isPrivate),
-      canGoBack: t.view.webContents.navigationHistory.canGoBack(),
-      canGoForward: t.view.webContents.navigationHistory.canGoForward(),
+      canGoBack: Boolean(t.view && !t.view.webContents.isDestroyed() && t.view.webContents.navigationHistory.canGoBack()),
+      canGoForward: Boolean(t.view && !t.view.webContents.isDestroyed() && t.view.webContents.navigationHistory.canGoForward()),
       hasActiveJob: Boolean(t.activeJobId && jobStore.getJob(t.activeJobId)?.active),
     }));
 
@@ -173,7 +183,8 @@ function getShellState() {
           id: activeTab.id,
           url: activeTab.url,
           title: activeTab.title,
-          isLoading: activeTab.isLoading,
+          isLoading: Boolean(activeTab.isLoading),
+          isSleeping: Boolean(activeTab.isSleeping),
           desktopMode: activeTab.desktopMode,
           isPrivate: Boolean(activeTab.isPrivate),
           xrayVisible: activeTab.xrayVisible,
@@ -182,6 +193,8 @@ function getShellState() {
           blockedCount: activeTab.blockedCount || 0,
           blockedPopupsCount: activeTab.blockedPopupsCount || 0,
           shieldsEnabled: activeShields.shieldsEnabled !== false,
+          darkMode: getTabDarkMode(activeTab),
+          hiddenCount: Array.isArray(activeTab.hiddenSelectors) ? activeTab.hiddenSelectors.length : 0,
           isBookmarked,
           hasInjectedBottomUi: Boolean(activeTab.injectedUi && activeTab.injectedUi.hasInteractiveBottomUi),
           pageFiles: getTabPageFiles(activeTab),
@@ -230,11 +243,11 @@ function layoutActiveTab({ animate = false } = {}) {
 
   const activeTab = activeTabId ? tabs.get(activeTabId) : null;
   for (const tab of tabs.values()) {
-    if (tab.id !== activeTabId) {
+    if (tab.id !== activeTabId && tab.view) {
       tab.view.setVisible(false);
     }
   }
-  if (!activeTab) return;
+  if (!activeTab || !activeTab.view || activeTab.view.webContents.isDestroyed()) return;
 
   if (overlayOpen || targetBounds.height < 24) {
     activeTab.view.setVisible(false);
@@ -253,7 +266,7 @@ function layoutActiveTab({ animate = false } = {}) {
     const startAt = Date.now();
     const duration = 150;
     layoutAnimTimer = setInterval(() => {
-      if (!mainWindow || mainWindow.isDestroyed() || activeTab.view.webContents.isDestroyed()) {
+      if (!mainWindow || mainWindow.isDestroyed() || !activeTab.view || activeTab.view.webContents.isDestroyed()) {
         clearInterval(layoutAnimTimer);
         layoutAnimTimer = null;
         return;
@@ -289,7 +302,7 @@ function layoutActiveTab({ animate = false } = {}) {
 }
 
 async function syncChromePillForTab(tab) {
-  if (!tab || tab.view.webContents.isDestroyed()) return;
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   const wc = tab.view.webContents;
   const hudToken = tab.hudToken || crypto.randomUUID();
   tab.hudToken = hudToken;
@@ -446,7 +459,7 @@ function getTabPageFiles(tabOrId) {
 }
 
 async function installPageFileHooksForTab(tab) {
-  if (!tab || tab.view.webContents.isDestroyed()) return;
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   const token = tab.pageFileToken || crypto.randomUUID();
   tab.pageFileToken = token;
   const frames = tab.view.webContents.mainFrame.framesInSubtree;
@@ -475,7 +488,7 @@ async function installPageFileHooksForTab(tab) {
 
 async function scanTabPageFiles(tabId) {
   const tab = tabs.get(tabId);
-  if (!tab || tab.view.webContents.isDestroyed()) return [];
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return [];
   try {
     await installPageFileHooksForTab(tab);
     const frames = tab.view.webContents.mainFrame.framesInSubtree;
@@ -503,7 +516,7 @@ async function scanTabPageFiles(tabId) {
 }
 
 async function syncShieldsCosmetic(tab) {
-  if (!tab || tab.view.webContents.isDestroyed()) return;
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
   const enableBlock = Boolean(!shields || (shields.shieldsEnabled && shields.blockAdsTrackers));
   try {
@@ -529,7 +542,7 @@ async function syncShieldsCosmetic(tab) {
 
 function findTabByWebContentsId(webContentsId) {
   for (const tab of tabs.values()) {
-    if (!tab.view.webContents.isDestroyed() && tab.view.webContents.id === webContentsId) {
+    if (tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.id === webContentsId) {
       return tab;
     }
   }
@@ -740,32 +753,54 @@ function configureSession(partitionName) {
   });
 }
 
+async function syncHiddenElements(tab) {
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
+  const list = Array.isArray(tab.hiddenSelectors) ? tab.hiddenSelectors : [];
+  try {
+    await tab.view.webContents.executeJavaScript(`
+      (() => {
+        if (!globalThis.__AutoDomOverlay) { ${OVERLAY_SOURCE} }
+        return globalThis.__AutoDomOverlay.applyHiddenSelectors(${JSON.stringify(list)}, document, false);
+      })();
+    `);
+  } catch {
+    // ignore mid-navigation
+  }
+}
+
 async function applyViewportMode(tab) {
-  if (!tab || tab.view.webContents.isDestroyed()) return;
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   const wc = tab.view.webContents;
   const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
   const boundsW = tab.view && typeof tab.view.getBounds === 'function' ? tab.view.getBounds().width : 0;
   const targetW = boundsW > 0 ? boundsW : winWidth;
+  const darkMode = getTabDarkMode(tab);
   try {
     if (!tab.desktopMode) {
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
-          return globalThis.__AutoDomViewportFit.applyFitMobile(document, { viewportWidth: ${JSON.stringify(targetW)} });
+          const r = globalThis.__AutoDomViewportFit.applyFitMobile(document, { viewportWidth: ${JSON.stringify(targetW)} });
+          globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});
+          return r;
         })();
       `);
     } else if (winWidth < 768) {
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
-          return globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
+          const r = globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
+          globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});
+          return r;
         })();
       `);
     } else {
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
-          return globalThis.__AutoDomViewportFit.removeFitMobile(document);
+          const r = globalThis.__AutoDomViewportFit.removeFitMobile(document);
+          globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});
+          return r;
         })();
       `);
     }
@@ -806,7 +841,7 @@ async function ensureInjected(webContents, options = {}) {
 }
 
 async function renderPageHud(tab, hudState) {
-  if (!tab || tab.view.webContents.isDestroyed()) return;
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   try {
     await ensureInjected(tab.view.webContents, {
       includeDistiller: false,
@@ -850,6 +885,7 @@ function scheduleJobResume(tab, jobId, delayMs = 280) {
 async function inspectTab(tabId, opts = {}) {
   const tab = tabs.get(tabId);
   if (!tab) throw new Error('Tab not found');
+  if (tab.isSleeping || !tab.view) wakeTab(tab);
 
   const wc = tab.view.webContents;
   await ensureInjected(wc, { includeDistiller: true, includeRuntime: false, includeOverlay: true });
@@ -927,12 +963,14 @@ async function toggleXRay(tabId, show) {
   if (!tab) return;
   tab.xrayVisible = Boolean(show);
   if (!tab.xrayVisible) {
-    try {
-      await tab.view.webContents.executeJavaScript(
-        `if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);`
-      );
-    } catch {
-      // ignore
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
+      try {
+        await tab.view.webContents.executeJavaScript(
+          `if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);`
+        );
+      } catch {
+        // ignore
+      }
     }
     emitStateUpdate();
   } else {
@@ -943,6 +981,7 @@ async function toggleXRay(tabId, show) {
 async function runDryRun(tabId, { script, rawData, submitGuard = true }) {
   const tab = tabs.get(tabId);
   if (!tab) throw new Error('Tab not found');
+  if (tab.isSleeping || !tab.view) wakeTab(tab);
   const wc = tab.view.webContents;
 
   await ensureInjected(wc, { includeDistiller: false, includeRuntime: true, includeOverlay: true });
@@ -988,16 +1027,18 @@ async function clearOverlays(tabId) {
   const tab = tabs.get(tabId);
   if (!tab) return;
   tab.xrayVisible = false;
-  try {
-    await tab.view.webContents.executeJavaScript(`
-      if (globalThis.__AutoDomOverlay) {
-        globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);
-        globalThis.__AutoDomOverlay.clearLayer('dryrun-layer', document);
-        globalThis.__AutoDomOverlay.clearLayer('hud-layer', document);
-      }
-    `);
-  } catch {
-    // ignore
+  if (tab.view && !tab.view.webContents.isDestroyed()) {
+    try {
+      await tab.view.webContents.executeJavaScript(`
+        if (globalThis.__AutoDomOverlay) {
+          globalThis.__AutoDomOverlay.clearLayer('xray-layer', document);
+          globalThis.__AutoDomOverlay.clearLayer('dryrun-layer', document);
+          globalThis.__AutoDomOverlay.clearLayer('hud-layer', document);
+        }
+      `);
+    } catch {
+      // ignore
+    }
   }
   emitStateUpdate();
 }
@@ -1007,7 +1048,7 @@ async function executeTabJob(tabId, jobId) {
   const job = jobStore.getJob(jobId);
   if (!tab || !job) return null;
   if (tab.executingJob) return null;
-
+  if (tab.isSleeping || !tab.view) wakeTab(tab);
   const wc = tab.view.webContents;
   tab.executingJob = true;
   tab.navigatedDuringRun = false;
@@ -1178,21 +1219,23 @@ async function emergencyStop(targetTabId = null) {
       tab.resumeTimer = null;
     }
     const stopped = jobStore.stopAllActiveForTab(tab.id, 'Stopped by Emergency Kill Switch (Esc)');
-    try {
-      await tab.view.webContents.executeJavaScript(`
-        (() => {
-          globalThis.__autodomAbortSignal = true;
-          if (globalThis.__autodomActiveTimers) {
-            for (const t of globalThis.__autodomActiveTimers) clearTimeout(t);
-            globalThis.__autodomActiveTimers.clear();
-          }
-        })();
-      `);
-      if (stopped.length > 0) {
-        await renderPageHud(tab, jobStore.getHudSnapshot(stopped[0].id));
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
+      try {
+        await tab.view.webContents.executeJavaScript(`
+          (() => {
+            globalThis.__autodomAbortSignal = true;
+            if (globalThis.__autodomActiveTimers) {
+              for (const t of globalThis.__autodomActiveTimers) clearTimeout(t);
+              globalThis.__autodomActiveTimers.clear();
+            }
+          })();
+        `);
+        if (stopped.length > 0) {
+          await renderPageHud(tab, jobStore.getHudSnapshot(stopped[0].id));
+        }
+      } catch {
+        // ignore if view closed
       }
-    } catch {
-      // ignore if view closed
     }
   }
   persistSessionState();
@@ -1201,7 +1244,7 @@ async function emergencyStop(targetTabId = null) {
 }
 
 async function syncStartPageLinks(tab) {
-  if (!tab || tab.view.webContents.isDestroyed() || !isStartPageUrl(tab.url)) return;
+  if (!tab || !tab.view || tab.view.webContents.isDestroyed() || !isStartPageUrl(tab.url)) return;
   const pinned = browserDataStore ? browserDataStore.listPinned() : [];
   const bookmarks = browserDataStore ? browserDataStore.listBookmarks() : [];
   try {
@@ -1213,17 +1256,12 @@ async function syncStartPageLinks(tab) {
   }
 }
 
-function createTab(initialUrl, makeActive = true, opts = {}) {
-  const id = String(opts.id || '').trim() || crypto.randomUUID();
-  const isPrivate = Boolean(opts.isPrivate);
-  const partition = isPrivate ? `autodom-incognito-${id}` : 'persist:autodom-browser';
-
-  configureSession(partition);
-
+function createAndAttachTabView(tab) {
+  configureSession(tab.partition);
   const view = new WebContentsView({
     webPreferences: {
       preload: path.join(__dirname, 'preload-page.js'),
-      partition,
+      partition: tab.partition,
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -1232,40 +1270,9 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
   if (typeof view.setBackgroundColor === 'function') {
     view.setBackgroundColor('#ffffff');
   }
-
-  const targetUrl = normalizeNavigationUrl(initialUrl, getDefaultHomeUrl());
-  const defaultDesktop = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] >= 768 : true;
-  const initScrollX = Math.max(0, Math.round(Number(opts.scrollX) || 0));
-  const initScrollY = Math.max(0, Math.round(Number(opts.scrollY) || 0));
-  const tab = {
-    id,
-    view,
-    partition,
-    url: targetUrl,
-    title: opts.title || (isStartPageUrl(targetUrl) ? 'Start Page' : 'Loading…'),
-    isLoading: true,
-    desktopMode: opts.desktopMode !== undefined ? Boolean(opts.desktopMode) : defaultDesktop,
-    isPrivate,
-    blockedCount: 0,
-    blockedPopupsCount: 0,
-    pageFileToken: null,
-    xrayVisible: false,
-    lastInspection: null,
-    activeJobId: opts.activeJobId || null,
-    activeRun: null,
-    hudToken: null,
-    loginToken: null,
-    executingJob: false,
-    navigatedDuringRun: false,
-    resumeTimer: null,
-    scrollX: initScrollX,
-    scrollY: initScrollY,
-    pendingRestoreScroll: initScrollX > 0 || initScrollY > 0 ? { x: initScrollX, y: initScrollY } : null,
-    injectedUi: null,
-  };
-
-  tabs.set(id, tab);
-  tabOrder.push(id);
+  tab.view = view;
+  tab.isSleeping = false;
+  tab.isLoading = true;
 
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.contentView.addChildView(view);
@@ -1299,7 +1306,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     });
   });
 
-  wc.on('before-input-event', (event, input) => {
+  wc.on('before-input-event', (_event, input) => {
     if (input.type === 'keyDown' && input.key === 'Escape') {
       const hasActive =
         (tab.activeRun && !tab.activeRun.aborted) ||
@@ -1321,6 +1328,11 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
   });
 
   wc.on('did-navigate', (_event, url) => {
+    const prevOrigin = (() => { try { return new URL(tab.url).origin; } catch { return ''; } })();
+    const nextOrigin = (() => { try { return new URL(url).origin; } catch { return ''; } })();
+    if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin) {
+      tab.hiddenSelectors = [];
+    }
     tab.url = url;
     tab.xrayVisible = false;
     tab.lastInspection = null;
@@ -1348,6 +1360,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
 
   wc.on('dom-ready', () => {
     applyViewportMode(tab);
+    syncHiddenElements(tab);
     installPageFileHooksForTab(tab);
   });
 
@@ -1365,6 +1378,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     }
     await applyViewportMode(tab);
     await syncShieldsCosmetic(tab);
+    await syncHiddenElements(tab);
     await scanTabPageFiles(tab.id);
     await syncChromePillForTab(tab);
     if (tab.pendingRestoreScroll) {
@@ -1380,14 +1394,12 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     if (!tab.isPrivate) persistSessionState();
     emitStateUpdate();
 
-    // Attach login capture & autofill prompt for password forms
     try {
       await setupAutofillForTab(tab);
     } catch {
       // ignore on mid-navigation pages
     }
 
-    // Check if an active Persistent Job should auto-resume or re-attach on this page
     const matchingJob = jobStore.findActiveJobForTabAndUrl(tab.id, tab.url);
     if (matchingJob && matchingJob.active && matchingJob.persistent) {
       tab.activeJobId = matchingJob.id;
@@ -1421,6 +1433,54 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     }
   });
 
+  return view;
+}
+
+function createTab(initialUrl, makeActive = true, opts = {}) {
+  const id = String(opts.id || '').trim() || crypto.randomUUID();
+  const isPrivate = Boolean(opts.isPrivate);
+  const partition = isPrivate ? `autodom-incognito-${id}` : 'persist:autodom-browser';
+
+  const targetUrl = normalizeNavigationUrl(initialUrl, getDefaultHomeUrl());
+  const defaultDesktop = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] >= 768 : true;
+  const initScrollX = Math.max(0, Math.round(Number(opts.scrollX) || 0));
+  const initScrollY = Math.max(0, Math.round(Number(opts.scrollY) || 0));
+  const tab = {
+    id,
+    view: null,
+    partition,
+    url: targetUrl,
+    title: opts.title || (isStartPageUrl(targetUrl) ? 'Start Page' : 'Loading…'),
+    isLoading: true,
+    isSleeping: false,
+    lastActiveAt: Date.now(),
+    desktopMode: opts.desktopMode !== undefined ? Boolean(opts.desktopMode) : defaultDesktop,
+    isPrivate,
+    privateDarkMode: 'off',
+    hiddenSelectors: [],
+    blockedCount: 0,
+    blockedPopupsCount: 0,
+    pageFileToken: null,
+    xrayVisible: false,
+    lastInspection: null,
+    activeJobId: opts.activeJobId || null,
+    activeRun: null,
+    hudToken: null,
+    loginToken: null,
+    executingJob: false,
+    navigatedDuringRun: false,
+    resumeTimer: null,
+    scrollX: initScrollX,
+    scrollY: initScrollY,
+    pendingRestoreScroll: initScrollX > 0 || initScrollY > 0 ? { x: initScrollX, y: initScrollY } : null,
+    injectedUi: null,
+  };
+
+  tabs.set(id, tab);
+  tabOrder.push(id);
+
+  const view = createAndAttachTabView(tab);
+
   if (makeActive) {
     activeTabId = id;
     layoutActiveTab();
@@ -1428,10 +1488,69 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     view.setVisible(false);
   }
 
-  wc.loadURL(targetUrl).catch(() => {});
+  view.webContents.loadURL(targetUrl).catch(() => {});
   if (!opts.skipSessionSave && !tab.isPrivate) persistSessionState();
   emitStateUpdate();
   return tab;
+}
+
+function canSleepTab(tab) {
+  if (!tab || tab.id === activeTabId || tab.isSleeping || tab.isLoading) return false;
+  if (tab.executingJob || tab.resumeTimer) return false;
+  if (tab.activeJobId) {
+    const job = jobStore ? jobStore.getJob(tab.activeJobId) : null;
+    if (job && ['running', 'waiting_reload', 'resuming', 'submit_guard'].includes(job.status)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function sleepTab(tabId) {
+  const tab = tabs.get(tabId);
+  if (!canSleepTab(tab)) return false;
+  tab.pendingRestoreScroll = { x: tab.scrollX || 0, y: tab.scrollY || 0 };
+  tab.isSleeping = true;
+  tab.isLoading = false;
+  tab.xrayVisible = false;
+  if (tab.view) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.contentView.removeChildView(tab.view); } catch { /* ignore */ }
+    }
+    try {
+      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+    } catch { /* ignore */ }
+    tab.view = null;
+  }
+  if (!tab.isPrivate) persistSessionState();
+  emitStateUpdate();
+  return true;
+}
+
+function wakeTab(tab) {
+  if (!tab || (!tab.isSleeping && tab.view && !tab.view.webContents.isDestroyed())) return tab;
+  tab.pendingRestoreScroll = { x: tab.scrollX || 0, y: tab.scrollY || 0 };
+  const view = createAndAttachTabView(tab);
+  if (tab.id !== activeTabId) {
+    view.setVisible(false);
+  } else {
+    layoutActiveTab();
+  }
+  view.webContents.loadURL(tab.url || getDefaultHomeUrl()).catch(() => {});
+  emitStateUpdate();
+  return tab;
+}
+
+function sleepIdleTabs(minIdleMs = 0) {
+  const now = Date.now();
+  const sleptIds = [];
+  for (const id of tabOrder) {
+    const tab = tabs.get(id);
+    if (!canSleepTab(tab)) continue;
+    if (minIdleMs > 0 && now - (tab.lastActiveAt || now) < minIdleMs) continue;
+    if (sleepTab(id)) sleptIds.push(id);
+  }
+  return sleptIds;
 }
 
 function closeTab(tabId) {
@@ -1447,10 +1566,15 @@ function closeTab(tabId) {
     if (closedTabs.length > 15) closedTabs = closedTabs.slice(0, 15);
   }
   emergencyStop(tabId);
-  if (mainWindow && !mainWindow.isDestroyed()) {
-    mainWindow.contentView.removeChildView(tab.view);
+  if (tab.view) {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      try { mainWindow.contentView.removeChildView(tab.view); } catch { /* ignore */ }
+    }
+    try {
+      if (!tab.view.webContents.isDestroyed()) tab.view.webContents.close();
+    } catch { /* ignore */ }
+    tab.view = null;
   }
-  tab.view.webContents.close();
   tabs.delete(tabId);
   clearTabPageFiles(tabId);
   tabOrder = tabOrder.filter((id) => id !== tabId);
@@ -1459,21 +1583,30 @@ function closeTab(tabId) {
     createTab(getDefaultHomeUrl(), true);
   } else if (activeTabId == tabId) {
     activeTabId = tabOrder[tabOrder.length - 1];
-    layoutActiveTab();
     const nextActive = tabs.get(activeTabId);
-    if (nextActive) syncChromePillForTab(nextActive);
+    if (nextActive) {
+      nextActive.lastActiveAt = Date.now();
+      if (nextActive.isSleeping || !nextActive.view) wakeTab(nextActive);
+      else syncChromePillForTab(nextActive);
+    }
+    layoutActiveTab();
   }
   persistSessionState();
   emitStateUpdate();
 }
 
 function switchTab(tabId, opts = {}) {
-  if (!tabs.has(tabId)) return;
+  const tab = tabs.get(tabId);
+  if (!tab) return;
   activeTabId = tabId;
+  tab.lastActiveAt = Date.now();
   chromeAutoHidden = false;
-  layoutActiveTab();
-  const tab = tabs.get(activeTabId);
-  if (tab) syncChromePillForTab(tab);
+  if (tab.isSleeping || !tab.view) {
+    wakeTab(tab);
+  } else {
+    layoutActiveTab();
+    syncChromePillForTab(tab);
+  }
   if (!opts.skipSessionSave) persistSessionState();
   emitStateUpdate();
 }
@@ -1504,7 +1637,7 @@ function createVaultCodec() {
 }
 
 async function setupAutofillForTab(tab) {
-  if (!tab || !vaultStore || tab.view.webContents.isDestroyed()) return;
+  if (!tab || !tab.view || !vaultStore || tab.view.webContents.isDestroyed()) return;
   const wc = tab.view.webContents;
   const loginToken = crypto.randomUUID();
   tab.loginToken = loginToken;
@@ -1555,7 +1688,7 @@ async function setupAutofillForTab(tab) {
 }
 
 async function fillTabCredential(tab, credential) {
-  if (!tab || !credential || tab.view.webContents.isDestroyed()) return { filled: false };
+  if (!tab || !tab.view || !credential || tab.view.webContents.isDestroyed()) return { filled: false };
   return tab.view.webContents.executeJavaScript(`
     (() => {
       if (!globalThis.__AutoDomAutofill) { ${AUTOFILL_SOURCE} }
@@ -1609,8 +1742,12 @@ function registerIpcHandlers() {
     const tab = tabs.get(activeTabId);
     if (!tab) return false;
     tab.desktopMode = !tab.desktopMode;
-    tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
-    tab.view.webContents.reload();
+    if (tab.isSleeping || !tab.view) {
+      wakeTab(tab);
+    } else {
+      tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
+      tab.view.webContents.reload();
+    }
     persistSessionState();
     emitStateUpdate();
     return tab.desktopMode;
@@ -1621,8 +1758,12 @@ function registerIpcHandlers() {
     const nextDesktop = Boolean(wantDesktop);
     if (tab.desktopMode !== nextDesktop) {
       tab.desktopMode = nextDesktop;
-      tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
-      tab.view.webContents.reload();
+      if (tab.isSleeping || !tab.view) {
+        wakeTab(tab);
+      } else {
+        tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
+        tab.view.webContents.reload();
+      }
       persistSessionState();
       emitStateUpdate();
     } else {
@@ -1649,32 +1790,37 @@ function registerIpcHandlers() {
   ipcMain.handle('shell:navigate', (_e, rawUrl) => {
     const tab = tabs.get(activeTabId);
     if (!tab) return;
+    if (tab.isSleeping || !tab.view) wakeTab(tab);
     chromeAutoHidden = false;
     const url = normalizeNavigationUrl(rawUrl, getDefaultHomeUrl());
     tab.view.webContents.loadURL(url).catch(() => {});
   });
+  ipcMain.handle('shell:sleep-idle-tabs', () => sleepIdleTabs(0));
   ipcMain.handle('shell:go-back', () => {
     const tab = tabs.get(activeTabId);
-    if (tab && tab.view.webContents.navigationHistory.canGoBack()) {
+    if (tab && tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.navigationHistory.canGoBack()) {
       tab.view.webContents.navigationHistory.goBack();
     }
   });
   ipcMain.handle('shell:go-forward', () => {
     const tab = tabs.get(activeTabId);
-    if (tab && tab.view.webContents.navigationHistory.canGoForward()) {
+    if (tab && tab.view && !tab.view.webContents.isDestroyed() && tab.view.webContents.navigationHistory.canGoForward()) {
       tab.view.webContents.navigationHistory.goForward();
     }
   });
   ipcMain.handle('shell:reload', () => {
     const tab = tabs.get(activeTabId);
-    if (tab) tab.view.webContents.reload();
+    if (!tab) return;
+    if (tab.isSleeping || !tab.view) wakeTab(tab);
+    else if (!tab.view.webContents.isDestroyed()) tab.view.webContents.reload();
   });
   ipcMain.handle('shell:stop-loading', () => {
     const tab = tabs.get(activeTabId);
-    if (tab) tab.view.webContents.stop();
+    if (tab && tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.stop();
   });
   ipcMain.handle('shell:set-immersive', async (_e, want) => {
     immersiveMode = Boolean(want);
+    if (immersiveMode) drawerOpen = false;
     chromeAutoHidden = false;
     const tab = tabs.get(activeTabId);
     if (tab) await syncChromePillForTab(tab);
@@ -1709,7 +1855,7 @@ function registerIpcHandlers() {
   // Find in Page
   ipcMain.handle('browser:find-in-page', (_e, query, opts = {}) => {
     const tab = tabs.get(activeTabId);
-    if (!tab || !query) return 0;
+    if (!tab || !tab.view || tab.view.webContents.isDestroyed() || !query) return 0;
     return tab.view.webContents.findInPage(String(query), {
       findNext: Boolean(opts.findNext),
       forward: opts.forward !== false,
@@ -1717,7 +1863,7 @@ function registerIpcHandlers() {
   });
   ipcMain.handle('browser:stop-find', () => {
     const tab = tabs.get(activeTabId);
-    if (tab) tab.view.webContents.stopFindInPage('clearSelection');
+    if (tab && tab.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.stopFindInPage('clearSelection');
     return true;
   });
 
@@ -1848,18 +1994,69 @@ function registerIpcHandlers() {
     return list;
   });
 
-  // Privacy & Shields
+  // Privacy, Shields & Page Appearance
   ipcMain.handle('browser:shields-get', (_e, url) => browserDataStore.getShieldsForOrigin(url));
   ipcMain.handle('browser:shields-set', async (_e, url, patch) => {
     const next = browserDataStore.setShieldsForOrigin(url, patch);
     const activeTab = tabs.get(activeTabId);
-    if (activeTab) await syncShieldsCosmetic(activeTab);
+    if (activeTab) {
+      await syncShieldsCosmetic(activeTab);
+      if (patch && patch.darkMode !== undefined) await applyViewportMode(activeTab);
+    }
     emitStateUpdate();
     return next;
+  });
+  ipcMain.handle('browser:set-dark-mode', async (_e, mode) => {
+    const tab = tabs.get(activeTabId);
+    if (!tab) return 'off';
+    const nextMode = mode === 'amoled' || mode === 'dark' ? mode : 'off';
+    if (tab.isPrivate) {
+      tab.privateDarkMode = nextMode;
+    } else if (browserDataStore) {
+      browserDataStore.setShieldsForOrigin(tab.url, { darkMode: nextMode });
+    }
+    await applyViewportMode(tab);
+    emitStateUpdate();
+    return nextMode;
   });
 
   ipcMain.handle('autodom:inspect', (_e, opts) => inspectTab(activeTabId, opts));
   ipcMain.handle('autodom:toggle-xray', (_e, show) => toggleXRay(activeTabId, show));
+  ipcMain.handle('autodom:toggle-distraction-picker', async (_e, enable) => {
+    const tab = tabs.get(activeTabId);
+    if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return false;
+    const hudToken = tab.hudToken || crypto.randomUUID();
+    tab.hudToken = hudToken;
+    await tab.view.webContents.executeJavaScript(`
+      (() => {
+        if (!globalThis.__AutoDomOverlay) { ${OVERLAY_SOURCE} }
+        globalThis.__autodomHudCallback = (action, payload) => {
+          if (window.__autodomNativeBridge) {
+            return window.__autodomNativeBridge.hudAction(${JSON.stringify(hudToken)}, action, payload);
+          }
+        };
+        if (${JSON.stringify(Boolean(enable))}) {
+          globalThis.__AutoDomOverlay.enableDistractionPicker(document);
+        } else {
+          globalThis.__AutoDomOverlay.disableDistractionPicker(document);
+        }
+        return true;
+      })();
+    `).catch(() => {});
+    return Boolean(enable);
+  });
+  ipcMain.handle('autodom:clear-hidden-elements', async () => {
+    const tab = tabs.get(activeTabId);
+    if (!tab) return [];
+    tab.hiddenSelectors = [];
+    if (tab.view && !tab.view.webContents.isDestroyed()) {
+      await tab.view.webContents.executeJavaScript(`
+        if (globalThis.__AutoDomOverlay) globalThis.__AutoDomOverlay.clearHiddenElements(document);
+      `).catch(() => {});
+    }
+    emitStateUpdate();
+    return [];
+  });
   ipcMain.handle('autodom:flash-field', async (_e, { selector, frameIndex = 0 }) => {
     const tab = tabs.get(activeTabId);
     if (!tab) return false;
@@ -1984,7 +2181,7 @@ function registerIpcHandlers() {
 
   // Page-to-Main RPC with per-run ephemeral token verification
   ipcMain.handle('autodom:page-rpc', async (event, { token, action, payload }) => {
-    const tab = Array.from(tabs.values()).find((t) => t.view.webContents === event.sender);
+    const tab = Array.from(tabs.values()).find((t) => t.view && t.view.webContents === event.sender);
     if (!tab || !tab.activeRun || tab.activeRun.token !== token) {
       throw new Error('Unauthorized or expired AutoDOM execution token');
     }
@@ -2093,7 +2290,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('autodom:hud-action', async (event, { token, action, payload }) => {
-    const tab = Array.from(tabs.values()).find((t) => t.view.webContents === event.sender);
+    const tab = Array.from(tabs.values()).find((t) => t.view && t.view.webContents === event.sender);
     if (!tab || tab.hudToken !== token) return false;
 
     if (action === 'stopJob') {
@@ -2117,6 +2314,18 @@ function registerIpcHandlers() {
       sendToShell('autodom:xray-selected', payload);
     } else if (action === 'copyText') {
       clipboard.writeText(String(payload?.text || ''));
+    } else if (action === 'hideElement') {
+      const sel = String(payload?.selector || '').trim();
+      if (sel) {
+        if (!Array.isArray(tab.hiddenSelectors)) tab.hiddenSelectors = [];
+        if (!tab.hiddenSelectors.includes(sel)) tab.hiddenSelectors.push(sel);
+        emitStateUpdate();
+      }
+    } else if (action === 'clearHiddenElements') {
+      tab.hiddenSelectors = [];
+      emitStateUpdate();
+    } else if (action === 'distractionPickerClosed') {
+      emitStateUpdate();
     } else if (action === 'scrollPosition') {
       tab.scrollX = Math.max(0, Math.round(Number(payload?.scrollX) || 0));
       tab.scrollY = Math.max(0, Math.round(Number(payload?.scrollY) || 0));
@@ -2192,7 +2401,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('autodom:login-capture', (_e, { token, payload }) => {
-    const tab = Array.from(tabs.values()).find((t) => t.view.webContents === _e.sender);
+    const tab = Array.from(tabs.values()).find((t) => t.view && t.view.webContents === _e.sender);
     if (!tab || tab.isPrivate || tab.loginToken !== token || !payload || !payload.password) return false;
     if (!vaultStore.getSettings().offerSave) return false;
     if (vaultStore.hasMatchingCredential(payload.origin, payload.username, payload.password)) {
@@ -2211,7 +2420,7 @@ function registerIpcHandlers() {
   });
 
   ipcMain.handle('autodom:page-file-detected', (_e, { token, payload }) => {
-    const tab = Array.from(tabs.values()).find((t) => t.view.webContents === _e.sender);
+    const tab = Array.from(tabs.values()).find((t) => t.view && t.view.webContents === _e.sender);
     if (!tab || tab.pageFileToken !== token || !payload || !payload.url) return false;
     upsertTabPageFile(tab, payload, true);
     if (tab.id === activeTabId) emitStateUpdate();
@@ -2420,6 +2629,10 @@ async function createAppWindow() {
 app.whenReady().then(async () => {
   await createAppWindow();
 
+  if (!tabSleepTimer) {
+    tabSleepTimer = setInterval(() => sleepIdleTabs(IDLE_TAB_SLEEP_MS), 60000);
+  }
+
   // Optional automated E2E driver when launched with AUTODOM_E2E=1
   if (process.env.AUTODOM_E2E === '1') {
     const { runElectronSelfTest } = require('../../tests/electron-driver');
@@ -2427,6 +2640,11 @@ app.whenReady().then(async () => {
       app,
       mainWindow,
       getActiveTab: () => tabs.get(activeTabId),
+      getTabById: (tid) => tabs.get(tid),
+      sleepTab,
+      sleepIdleTabs,
+      wakeTab,
+      switchTab,
       demoServer,
       jobStore,
       recipeStore,
@@ -2448,6 +2666,10 @@ app.whenReady().then(async () => {
 });
 
 app.on('before-quit', () => {
+  if (tabSleepTimer) {
+    clearInterval(tabSleepTimer);
+    tabSleepTimer = null;
+  }
   persistSessionState();
 });
 

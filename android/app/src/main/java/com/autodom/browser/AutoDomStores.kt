@@ -884,6 +884,10 @@ class AndroidBrowserDataStore(context: Context) {
             put("blockAdsTrackers", ov?.optBoolean("blockAdsTrackers", defaultShields.optBoolean("blockAdsTrackers", true)) ?: defaultShields.optBoolean("blockAdsTrackers", true))
             put("blockPopups", ov?.optBoolean("blockPopups", defaultShields.optBoolean("blockPopups", true)) ?: defaultShields.optBoolean("blockPopups", true))
             put("isolateThirdParty", ov?.optBoolean("isolateThirdParty", defaultShields.optBoolean("isolateThirdParty", true)) ?: defaultShields.optBoolean("isolateThirdParty", true))
+            val dm = ov?.optString("darkMode")?.takeIf { it in listOf("off", "dark", "amoled") }
+                ?: defaultShields.optString("darkMode", "off").takeIf { it in listOf("off", "dark", "amoled") }
+                ?: "off"
+            put("darkMode", dm)
         }
     }
 
@@ -895,6 +899,10 @@ class AndroidBrowserDataStore(context: Context) {
         val next = JSONObject(prev.toString())
         for (k in listOf("shieldsEnabled", "blockAdsTrackers", "blockPopups", "isolateThirdParty")) {
             if (patch.has(k)) next.put(k, patch.optBoolean(k))
+        }
+        if (patch.has("darkMode")) {
+            val dm = patch.optString("darkMode", "off")
+            if (dm in listOf("off", "dark", "amoled")) next.put("darkMode", dm)
         }
         originShields[origin] = next
         save()

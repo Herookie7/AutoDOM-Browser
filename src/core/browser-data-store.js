@@ -57,6 +57,7 @@
         blockAdsTrackers: true,
         blockPopups: true,
         isolateThirdParty: true,
+        darkMode: 'off',
       };
       this.originShields = {};
       this.load();
@@ -82,11 +83,15 @@
         this.downloads = parsed.downloads.filter((d) => d && d.id).slice(0, 100);
       }
       if (parsed.defaultShields && typeof parsed.defaultShields === 'object') {
+        const dm = ['off', 'dark', 'amoled'].includes(parsed.defaultShields.darkMode)
+          ? parsed.defaultShields.darkMode
+          : 'off';
         this.defaultShields = {
           shieldsEnabled: parsed.defaultShields.shieldsEnabled !== false,
           blockAdsTrackers: parsed.defaultShields.blockAdsTrackers !== false,
           blockPopups: parsed.defaultShields.blockPopups !== false,
           isolateThirdParty: parsed.defaultShields.isolateThirdParty !== false,
+          darkMode: dm,
         };
       }
       if (parsed.originShields && typeof parsed.originShields === 'object') {
@@ -383,12 +388,16 @@
     getShieldsForOrigin(urlOrOrigin) {
       const origin = normalizeOrigin(urlOrOrigin);
       const override = origin && this.originShields[origin] ? this.originShields[origin] : {};
+      const dm = ['off', 'dark', 'amoled'].includes(override.darkMode)
+        ? override.darkMode
+        : this.defaultShields.darkMode || 'off';
       return {
         origin,
         shieldsEnabled: override.shieldsEnabled !== undefined ? override.shieldsEnabled : this.defaultShields.shieldsEnabled,
         blockAdsTrackers: override.blockAdsTrackers !== undefined ? override.blockAdsTrackers : this.defaultShields.blockAdsTrackers,
         blockPopups: override.blockPopups !== undefined ? override.blockPopups : this.defaultShields.blockPopups,
         isolateThirdParty: override.isolateThirdParty !== undefined ? override.isolateThirdParty : this.defaultShields.isolateThirdParty,
+        darkMode: dm,
         hasOverride: Boolean(origin && this.originShields[origin]),
       };
     }
@@ -400,6 +409,9 @@
       const next = { ...prev };
       for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {
         if (patch[k] !== undefined) next[k] = Boolean(patch[k]);
+      }
+      if (patch.darkMode !== undefined && ['off', 'dark', 'amoled'].includes(patch.darkMode)) {
+        next.darkMode = patch.darkMode;
       }
       this.originShields[origin] = next;
       this.save();

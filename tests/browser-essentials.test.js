@@ -84,12 +84,14 @@ test('BrowserDataStore records normal history, ignores Private/Incognito visits,
   assert.equal(defaultShield.shieldsEnabled, true);
   assert.equal(defaultShield.blockAdsTrackers, true);
 
-  store.setShieldsForOrigin('https://portal.example.edu', { blockPopups: false, isolateThirdParty: false });
+  store.setShieldsForOrigin('https://portal.example.edu', { blockPopups: false, isolateThirdParty: false, darkMode: 'amoled' });
   const reloaded = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
   const siteShield = reloaded.getShieldsForOrigin('https://portal.example.edu/other');
   assert.equal(siteShield.blockAdsTrackers, true);
   assert.equal(siteShield.blockPopups, false);
   assert.equal(siteShield.isolateThirdParty, false);
+  assert.equal(siteShield.darkMode, 'amoled');
+  assert.equal(reloaded.getShieldsForOrigin('https://other.example.com/').darkMode, 'off');
 
   reloaded.clearHistory('all');
   assert.equal(reloaded.searchHistory().length, 0);

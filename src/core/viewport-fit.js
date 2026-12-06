@@ -8,9 +8,45 @@
   'use strict';
 
   const STYLE_ID = '__autodom-mobile-fit';
+  const DARK_STYLE_ID = '__autodom-force-dark';
+  const DARK_ATTR = 'data-autodom-dark';
   const VIEWPORT_ORIG_ATTR = 'data-autodom-orig-viewport';
   const FIT_ATTR = 'data-autodom-fit';
   const FOOTER_PAD_ATTR = 'data-autodom-fit-footer';
+
+  const FORCE_DARK_CSS = `
+    html[${DARK_ATTR}="amoled"] {
+      background-color: #ffffff !important;
+      color: #000000 !important;
+      filter: invert(1) hue-rotate(180deg) !important;
+      color-scheme: dark !important;
+      min-height: 100%;
+    }
+    html[${DARK_ATTR}="dark"] {
+      background-color: #f0f2f5 !important;
+      color: #111318 !important;
+      filter: invert(0.91) hue-rotate(180deg) contrast(1.04) !important;
+      color-scheme: dark !important;
+      min-height: 100%;
+    }
+    html[${DARK_ATTR}] img,
+    html[${DARK_ATTR}] picture,
+    html[${DARK_ATTR}] video,
+    html[${DARK_ATTR}] canvas,
+    html[${DARK_ATTR}] iframe,
+    html[${DARK_ATTR}] [style*="background-image"],
+    html[${DARK_ATTR}] input[type="checkbox"],
+    html[${DARK_ATTR}] input[type="radio"],
+    html[${DARK_ATTR}] input[type="color"],
+    html[${DARK_ATTR}] #__autodom-host {
+      filter: invert(1) hue-rotate(180deg) !important;
+    }
+    html[${DARK_ATTR}] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+    html[${DARK_ATTR}] select,
+    html[${DARK_ATTR}] textarea {
+      border-color: rgba(110, 120, 140, 0.55) !important;
+    }
+  `;
 
   const FIT_MOBILE_CSS = `
     html {
@@ -366,12 +402,36 @@
     return { applied: true, mode: 'desktop_viewport', width };
   }
 
+  function applyForceDark(doc = document, mode = 'off') {
+    if (!doc || !doc.documentElement) return { applied: false, mode: 'off' };
+    const cleanMode = mode === 'amoled' || mode === 'dark' ? mode : 'off';
+    const existing = doc.getElementById(DARK_STYLE_ID);
+    if (cleanMode === 'off') {
+      if (existing) existing.remove();
+      doc.documentElement.removeAttribute(DARK_ATTR);
+      return { applied: false, mode: 'off' };
+    }
+    let style = existing;
+    if (!style) {
+      style = doc.createElement('style');
+      style.id = DARK_STYLE_ID;
+      style.setAttribute('data-autodom-ui', 'true');
+      (doc.head || doc.documentElement).appendChild(style);
+    }
+    style.textContent = FORCE_DARK_CSS;
+    doc.documentElement.setAttribute(DARK_ATTR, cleanMode);
+    return { applied: true, mode: cleanMode };
+  }
+
   return {
     STYLE_ID,
+    DARK_STYLE_ID,
     FIT_MOBILE_CSS,
+    FORCE_DARK_CSS,
     measureFixedBars,
     applyFitMobile,
     removeFitMobile,
     applyDesktopViewport,
+    applyForceDark,
   };
 });
