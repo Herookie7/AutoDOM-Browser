@@ -87,3 +87,46 @@ test('applyDesktopViewport removes mobile override and applies 1280px desktop vi
   removeFitMobile(doc);
   assert.equal(doc.querySelector('meta[name="viewport"]'), null);
 });
+
+test('applyFitMobile configures wide table scroll container, fills 100% width, and pads fixed footers', () => {
+  const dom = new JSDOM(`
+    <!DOCTYPE html>
+    <html>
+      <body>
+        <div id="outer-wrap" style="width:980px;">
+          <div id="tbl-holder">
+            <table id="wide-tbl" style="width:920px;">
+              <thead><tr><th>A</th><th>B</th><th>C</th></tr></thead>
+              <tbody><tr><td>1</td><td>2</td><td>3</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+        <footer id="sticky-ftr" style="position:fixed;bottom:0;left:0;right:0;height:40px;">© Powered by Test</footer>
+      </body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  Object.defineProperty(dom.window, 'innerWidth', { value: 360, configurable: true });
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+
+  // Mock layout dimensions for JSDOM elements
+  doc.getElementById('wide-tbl').getBoundingClientRect = () => ({ left: 0, right: 920, top: 60, bottom: 200, width: 920, height: 140 });
+  Object.defineProperty(doc.getElementById('wide-tbl'), 'scrollWidth', { value: 920, configurable: true });
+  doc.getElementById('sticky-ftr').getBoundingClientRect = () => ({ left: 0, right: 360, top: 760, bottom: 800, width: 360, height: 40 });
+
+  const res = applyFitMobile(doc);
+  assert.equal(res.applied, true);
+  assert.equal(res.bottomFooterHeight, 40);
+  assert.equal(doc.getElementById('tbl-holder').getAttribute('data-autodom-fit'), 'table-scroll');
+  assert.equal(doc.getElementById('outer-wrap').getAttribute('data-autodom-fit'), 'constrain-width');
+  assert.equal(doc.body.getAttribute('data-autodom-fit-footer'), '1');
+  assert.equal(doc.documentElement.style.getPropertyValue('--autodom-body-footer-pad'), '60px');
+
+  const css = doc.getElementById(STYLE_ID).textContent;
+  assert.match(css, /width:\s*100%\s*!important/);
+  assert.match(css, /\[data-autodom-fit="table-scroll"\]/);
+
+  removeFitMobile(doc);
+  assert.equal(doc.body.hasAttribute('data-autodom-fit-footer'), false);
+  assert.equal(doc.documentElement.style.getPropertyValue('--autodom-body-footer-pad'), '');
+});

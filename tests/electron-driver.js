@@ -819,6 +819,122 @@ async function runElectronSelfTest(ctx) {
   assert.equal(webviewInterceptedDl.partsCount, 8);
   assert.equal(fs.existsSync(webviewInterceptedDl.savePath), true);
 
+  // 12. Verify Wide Table, Sticky Footer & Floating Pill Non-Overlap at 360x800 and 412x915
+  console.log('[E2E] 12. Verifying Wide Table, Sticky Footer & Non-Overlapping Controls on 360x800 and 412x915...');
+  const wideTab = createTab(`${demoServer.baseUrl}/portal/mobile-wide`, true, { desktopMode: false });
+  await resizeAndSync(360, 800);
+  await waitFor(() => !wideTab.isLoading && wideTab.url.includes('/portal/mobile-wide'), 10000, 80, 'wide portal load');
+  await waitFor(
+    () => wideTab.view.webContents.executeJavaScript(`Boolean(document.getElementById('__autodom-mobile-fit'))`),
+    5000,
+    60,
+    'Fit Mobile injected on wide portal'
+  );
+
+  // Enter Immersive Mode so floating exit pill renders alongside fixed header (#meu-header-menu) & fixed footer (#gn-footer)
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-immersive').click();`);
+  await waitFor(() => wideTab.view.getBounds().height >= 795, 4000, 50, 'wideTab immersive height >= 795 at 360x800');
+  let lastDiag360 = null;
+  const layout360 = await waitFor(
+    async () => {
+      const val = await wideTab.view.webContents.executeJavaScript(`
+        (() => {
+          const pill = document.getElementById('__autodom-host')?.shadowRoot?.getElementById('immersive-exit-btn');
+          const menu = document.getElementById('meu-header-menu');
+          const ftr = document.getElementById('gn-footer');
+          const wrap = document.querySelector('.page-wrapper');
+          const card = document.getElementById('wide-table-card');
+          const tbl = document.getElementById('wide-portal-table');
+          if (!pill || !menu || !ftr || !wrap || !card || !tbl) {
+            return { __pending: true, reason: 'missing', hasPill: Boolean(pill), hasCard: Boolean(card) };
+          }
+          if (card.getAttribute('data-autodom-fit') !== 'table-scroll') {
+            return {
+              __pending: true,
+              reason: 'fit-attr',
+              fitAttr: card.getAttribute('data-autodom-fit'),
+              wrapAttr: wrap.getAttribute('data-autodom-fit'),
+              vw: window.innerWidth,
+              tblScrollW: tbl.scrollWidth,
+              tblRectW: Math.round(tbl.getBoundingClientRect().width),
+            };
+          }
+          const pr = pill.getBoundingClientRect();
+          const mr = menu.getBoundingClientRect();
+          const fr = ftr.getBoundingClientRect();
+          const br = document.body.getBoundingClientRect();
+          const wr = wrap.getBoundingClientRect();
+          return {
+            innerW: window.innerWidth,
+            docClientW: document.documentElement.clientWidth,
+            docScrollW: document.documentElement.scrollWidth,
+            bodyW: Math.round(br.width),
+            wrapW: Math.round(wr.width),
+            bodyPadBottom: Math.round(parseFloat(getComputedStyle(document.body).paddingBottom) || 0),
+            cardFitAttr: card.getAttribute('data-autodom-fit'),
+            cardClientW: Math.round(card.clientWidth),
+            cardScrollW: Math.round(card.scrollWidth),
+            pillTop: Math.round(pr.top),
+            pillBottom: Math.round(pr.bottom),
+            menuBottom: Math.round(mr.bottom),
+            footerTop: Math.round(fr.top),
+          };
+        })()
+      `);
+      if (val && val.__pending) {
+        lastDiag360 = val;
+        return null;
+      }
+      return val;
+    },
+    4000,
+    60,
+    `360x800 wide layout metrics (${JSON.stringify(lastDiag360)})`
+  ).catch((err) => {
+    throw new Error(`${err.message} | lastDiag=${JSON.stringify(lastDiag360)}`);
+  });
+  assert.ok(layout360.docClientW >= 340 && layout360.docClientW <= 360, `Expected full viewport width, got ${layout360.docClientW}`);
+  assert.equal(layout360.bodyW, layout360.docClientW, `Expected body width (${layout360.bodyW}) to fill 100% of ${layout360.docClientW} (no right strip)`);
+  assert.equal(layout360.wrapW, layout360.docClientW, `Expected wrapper width (${layout360.wrapW}) to fill 100% of ${layout360.docClientW}`);
+  assert.ok(layout360.docScrollW <= layout360.docClientW, `Outer document overflows horizontally: ${layout360.docScrollW} > ${layout360.docClientW}`);
+  assert.equal(layout360.cardFitAttr, 'table-scroll');
+  assert.ok(layout360.cardScrollW >= 800 && layout360.cardClientW <= layout360.docClientW, 'Wide table must scroll smoothly inside card');
+  assert.ok(layout360.bodyPadBottom >= 50, `Expected body bottom padding >= 50px for fixed footer, got ${layout360.bodyPadBottom}px`);
+  assert.ok(layout360.pillTop > layout360.menuBottom, `Floating pill (${layout360.pillTop}) overlapped top header (${layout360.menuBottom})`);
+  assert.ok(layout360.pillBottom <= layout360.footerTop, `Floating pill (${layout360.pillBottom}) overlapped fixed footer (${layout360.footerTop})`);
+
+  // Exit Immersive smoothly & verify bounds restore
+  await wideTab.view.webContents.executeJavaScript(`
+    document.getElementById('__autodom-host').shadowRoot.getElementById('immersive-exit-btn').click();
+  `);
+  await waitFor(
+    () => !wideTab.isLoading && wideTab.view.getBounds().height <= 715 && wideTab.view.getBounds().height >= 680,
+    4000,
+    50,
+    '360x800 bounds restored smoothly'
+  );
+
+  // Repeat at 412x915 portrait phone viewport + verify AutoDOM Inspect still captures wide table fields
+  await resizeAndSync(412, 915);
+  let lastDiag412 = null;
+  await waitFor(
+    async () => {
+      const v = await wideTab.view.webContents.executeJavaScript(
+        `({ vw: window.innerWidth, cw: document.documentElement.clientWidth, sw: document.documentElement.scrollWidth, bw: Math.round(document.body.getBoundingClientRect().width), fit: document.getElementById('wide-table-card')?.getAttribute('data-autodom-fit') })`
+      );
+      lastDiag412 = v;
+      return v.vw === 412 && v.sw <= v.cw && v.bw === v.cw && v.fit === 'table-scroll';
+    },
+    4000,
+    60,
+    '412x915 full width zero overflow'
+  ).catch((err) => {
+    throw new Error(`${err.message} | lastDiag412=${JSON.stringify(lastDiag412)}`);
+  });
+  const inspWide = await inspectTab(wideTab.id, { showXRay: false });
+  assert.ok(inspWide.frames[0].fields.some((f) => String(f.name || '').startsWith('wide_')));
+  assert.ok(inspWide.compactBlueprint.tables.some((t) => t.selector && t.selector.includes('wide-portal-table')));
+
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 
   console.log('[E2E] ALL ELECTRON + SHELL UI SELF-TESTS PASSED!');

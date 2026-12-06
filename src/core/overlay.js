@@ -152,7 +152,7 @@
         .hud {
           position: fixed;
           right: 16px;
-          bottom: calc(16px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
+          bottom: calc(16px + var(--autodom-page-footer-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           width: 312px;
           max-width: calc(100vw - 24px);
           background: #ffffff;
@@ -259,7 +259,7 @@
         .autofill-bar {
           position: fixed;
           left: 16px;
-          bottom: calc(16px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
+          bottom: calc(16px + var(--autodom-page-footer-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           max-width: calc(100vw - 32px);
           background: #ffffff;
           color: #14161a;
@@ -310,7 +310,7 @@
             right: 12px;
             width: auto;
             max-width: calc(100vw - 24px);
-            bottom: calc(12px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
+            bottom: calc(12px + var(--autodom-page-footer-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
             padding: 10px 12px;
           }
           .hud .btn {
@@ -326,7 +326,7 @@
             left: 12px;
             right: 12px;
             max-width: calc(100vw - 24px);
-            bottom: calc(12px + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
+            bottom: calc(12px + var(--autodom-page-footer-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           }
           .btn-fill, .btn-dismiss, .autofill-select {
             min-width: 44px;
@@ -343,7 +343,7 @@
         .immersive-pill {
           position: fixed;
           right: 12px;
-          top: calc(10px + env(safe-area-inset-top, 0px));
+          bottom: calc(14px + var(--autodom-page-footer-h, 0px) + var(--autodom-hud-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           width: 40px;
           height: 40px;
           max-width: 44px;
@@ -352,6 +352,7 @@
           border: 1px solid rgba(255, 255, 255, 0.24);
           background: rgba(24, 24, 27, 0.86);
           color: #ffffff;
+          backdrop-filter: blur(8px);
           box-shadow: 0 4px 16px rgba(15, 23, 42, 0.28);
           pointer-events: auto;
           cursor: pointer;
@@ -361,14 +362,15 @@
           font-size: 15px;
           font-weight: 700;
           padding: 0;
+          z-index: 25;
         }
         .immersive-pill:hover { background: #18181b; }
         .chrome-reveal-strip {
           position: fixed;
-          top: 0;
-          left: 20%;
-          right: 20%;
-          height: 16px;
+          top: env(safe-area-inset-top, 0px);
+          left: 34%;
+          right: 34%;
+          height: 14px;
           pointer-events: auto;
           cursor: pointer;
           display: flex;
@@ -425,6 +427,51 @@
     return shadow;
   }
 
+  function measurePageFixedOffsets(doc) {
+    const win = doc && doc.defaultView;
+    const vw = (win && win.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0;
+    const vh = (win && win.innerHeight) || (doc.documentElement && doc.documentElement.clientHeight) || 0;
+    if (!win || !doc.body || vw <= 0 || vh <= 0 || typeof win.getComputedStyle !== 'function') {
+      return { headerH: 0, footerH: 0 };
+    }
+    let headerH = 0;
+    let footerH = 0;
+    const nodes = doc.body.querySelectorAll('header, footer, nav, div, section, aside');
+    const maxScan = Math.min(nodes.length, 240);
+    for (let i = 0; i < maxScan; i++) {
+      const el = nodes[i];
+      if (el.closest('#' + HOST_ID + ', [data-autodom-ui="true"]')) continue;
+      const cs = win.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+      const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      if (!r || r.height <= 0 || r.width < vw * 0.35) continue;
+      if (cs.position === 'fixed' && r.top <= 24 && r.height <= 140) {
+        headerH = Math.max(headerH, Math.ceil(r.bottom));
+      }
+      if (r.bottom >= vh - 24 && r.height <= 130 && r.top > vh * 0.5) {
+        footerH = Math.max(footerH, Math.ceil(vh - r.top));
+      }
+    }
+    return { headerH, footerH };
+  }
+
+  function syncFixedInsets(doc = document) {
+    const host = doc && doc.getElementById(HOST_ID);
+    if (!host) return { headerH: 0, footerH: 0, hudH: 0 };
+    const { headerH, footerH } = measurePageFixedOffsets(doc);
+    let hudH = 0;
+    const hudEl = host.shadowRoot && host.shadowRoot.querySelector('#hud-layer .hud');
+    if (hudEl && typeof hudEl.getBoundingClientRect === 'function') {
+      const hr = hudEl.getBoundingClientRect();
+      if (hr && hr.height > 0) hudH = Math.ceil(hr.height) + 10;
+    }
+    host.style.setProperty('--autodom-page-header-h', `${headerH}px`);
+    host.style.setProperty('--autodom-page-footer-h', `${footerH}px`);
+    host.style.setProperty('--autodom-hud-h', `${hudH}px`);
+    return { headerH, footerH, hudH };
+  }
+
   function clearLayer(layerId, doc = document) {
     const host = doc.getElementById(HOST_ID);
     if (!host || !host.shadowRoot) return;
@@ -441,6 +488,9 @@
     if (layerId === 'dryrun-layer' && doc.__autodomDryCleanup) {
       doc.__autodomDryCleanup();
       doc.__autodomDryCleanup = null;
+    }
+    if (layerId === 'hud-layer') {
+      syncFixedInsets(doc);
     }
   }
 
@@ -514,15 +564,18 @@
     actions.append(copyBtn, closeBtn);
     pill.append(info, actions);
 
-    // Position cleanly below or above tapped target without overflowing viewport
+    // Position cleanly below or above tapped target without overflowing viewport or colliding with header/footer
+    const { headerH, footerH } = syncFixedInsets(doc);
     const rTop = rect ? (rect.top ?? rect.y ?? 80) : 80;
     const rBottom = rect ? (rect.bottom ?? (rTop + (rect.height || 36))) : 116;
     const rLeft = rect ? (rect.left ?? rect.x ?? 12) : 12;
     const pillH = 66;
-    const preferBelow = rBottom + 10 + pillH <= vh - 12;
+    const minSafeTop = Math.max(8, headerH + 8);
+    const maxSafeBottom = vh - Math.max(12, footerH + 12);
+    const preferBelow = rBottom + 10 + pillH <= maxSafeBottom;
     const clampedTop = preferBelow
-      ? Math.max(8, rBottom + 8)
-      : Math.max(8, Math.min(vh - pillH - 12, rTop - pillH - 8));
+      ? Math.max(minSafeTop, Math.min(maxSafeBottom - pillH, rBottom + 8))
+      : Math.max(minSafeTop, Math.min(maxSafeBottom - pillH, rTop - pillH - 8));
 
     pill.style.top = `${Math.round(clampedTop)}px`;
     if (vw >= 768) {
@@ -893,6 +946,7 @@
     }
 
     layer.appendChild(hud);
+    syncFixedInsets(doc);
   }
 
   function flashElement(selector, doc = document) {
@@ -980,6 +1034,7 @@
 
     bar.append(fillBtn, dismissBtn);
     layer.appendChild(bar);
+    syncFixedInsets(doc);
   }
 
   function renderChromeControlPill({ immersive = false, autoHidden = false } = {}, doc = document) {
@@ -988,6 +1043,7 @@
       return;
     }
     const shadow = ensureHost(doc);
+    syncFixedInsets(doc);
     const layer = shadow.getElementById('immersive-layer');
     if (!layer) return;
     layer.innerHTML = '';
@@ -1049,6 +1105,7 @@
     let accumDown = 0;
     let accumUp = 0;
     let lastEmittedHidden = null;
+    let resizeLockUntil = 0;
 
     const getScrollPos = (target) => {
       if (target && target !== doc && target !== doc.documentElement && target !== doc.body && typeof target.scrollTop === 'number') {
@@ -1057,8 +1114,20 @@
       return win.scrollY || (doc.documentElement && doc.documentElement.scrollTop) || 0;
     };
 
+    const onResize = () => {
+      resizeLockUntil = Date.now() + 340;
+      lastY = getScrollPos(doc);
+      accumDown = 0;
+      accumUp = 0;
+      syncFixedInsets(doc);
+    };
+
     const onScroll = (e) => {
       const y = getScrollPos(e && e.target);
+      if (Date.now() < resizeLockUntil && y > 12) {
+        lastY = y;
+        return;
+      }
       const dy = y - lastY;
       lastY = y;
       if (Math.abs(dy) < 2) return;
@@ -1087,8 +1156,10 @@
     };
 
     win.addEventListener('scroll', onScroll, true);
+    win.addEventListener('resize', onResize);
     const cleanup = () => {
       win.removeEventListener('scroll', onScroll, true);
+      win.removeEventListener('resize', onResize);
       doc.__autodomScrollWatchAttached = false;
     };
     doc.__autodomScrollWatchCleanup = cleanup;
@@ -1099,6 +1170,7 @@
     HOST_ID,
     ensureHost,
     clearLayer,
+    syncFixedInsets,
     renderXRay,
     renderDryRun,
     renderHud,

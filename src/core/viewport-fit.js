@@ -10,21 +10,54 @@
   const STYLE_ID = '__autodom-mobile-fit';
   const VIEWPORT_ORIG_ATTR = 'data-autodom-orig-viewport';
   const FIT_ATTR = 'data-autodom-fit';
+  const FOOTER_PAD_ATTR = 'data-autodom-fit-footer';
 
   const FIT_MOBILE_CSS = `
-    html, body {
+    html {
+      width: 100% !important;
       max-width: 100vw !important;
+      min-width: 0 !important;
       overflow-x: hidden !important;
+      scrollbar-width: thin;
       box-sizing: border-box !important;
+    }
+    body {
+      width: 100% !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
+      min-height: 100% !important;
+      overflow-x: hidden !important;
+      margin-left: 0 !important;
+      margin-right: 0 !important;
+      box-sizing: border-box !important;
+    }
+    body[${FOOTER_PAD_ATTR}="1"] {
+      padding-bottom: var(--autodom-body-footer-pad, 0px) !important;
     }
     body *:not(#__autodom-host):not([data-autodom-ui="true"]) {
       box-sizing: border-box;
     }
     table:not(#__autodom-host table) {
       display: block !important;
+      width: 100% !important;
       max-width: 100% !important;
       overflow-x: auto !important;
       -webkit-overflow-scrolling: touch !important;
+    }
+    [${FIT_ATTR}="table-scroll"] {
+      display: block !important;
+      width: 100% !important;
+      max-width: 100% !important;
+      min-width: 0 !important;
+      overflow-x: auto !important;
+      -webkit-overflow-scrolling: touch !important;
+    }
+    [${FIT_ATTR}="table-scroll"] > table:not(#__autodom-host table) {
+      display: table !important;
+      width: max-content !important;
+      min-width: 100% !important;
+      max-width: none !important;
+      overflow-x: visible !important;
     }
     img, canvas, video {
       max-width: 100% !important;
@@ -56,7 +89,6 @@
     [${FIT_ATTR}="constrain-width"] {
       max-width: 100% !important;
       min-width: 0 !important;
-      width: auto !important;
     }
   `;
 
@@ -88,12 +120,44 @@
     rootEl.removeAttribute(VIEWPORT_ORIG_ATTR);
   }
 
-  function tagOverflowingContainers(doc) {
+  function measureFixedBars(doc) {
+    const win = doc && doc.defaultView;
+    const vw = (win && win.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0;
+    const vh = (win && win.innerHeight) || (doc.documentElement && doc.documentElement.clientHeight) || 0;
+    if (!win || !doc.body || vw <= 0 || vh <= 0 || typeof win.getComputedStyle !== 'function') {
+      return { topHeaderHeight: 0, bottomFooterHeight: 0 };
+    }
+
+    let topHeaderHeight = 0;
+    let bottomFooterHeight = 0;
+    const candidates = doc.body.querySelectorAll('header, footer, nav, div, section, aside');
+    const maxScan = Math.min(candidates.length, 240);
+    for (let i = 0; i < maxScan; i++) {
+      const el = candidates[i];
+      if (el.closest('#__autodom-host, [data-autodom-ui="true"]')) continue;
+      const cs = win.getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+      if (!rect || rect.height <= 0 || rect.width < vw * 0.35) continue;
+
+      if (cs.position === 'fixed' && rect.top <= 24 && rect.height <= 140) {
+        topHeaderHeight = Math.max(topHeaderHeight, Math.ceil(rect.bottom));
+      }
+      if (rect.bottom >= vh - 24 && rect.height <= 130 && rect.top > vh * 0.5) {
+        bottomFooterHeight = Math.max(bottomFooterHeight, Math.ceil(vh - rect.top));
+      }
+    }
+    return { topHeaderHeight, bottomFooterHeight };
+  }
+
+  function tagOverflowingContainers(doc, viewportWidthOverride = 0) {
     const win = doc.defaultView;
-    const vw =
+    const measuredW =
       (win && win.innerWidth) ||
       (doc.documentElement && doc.documentElement.clientWidth) ||
       0;
+    const vw = Number(viewportWidthOverride) > 0 ? Number(viewportWidthOverride) : measuredW;
     if (!win || vw <= 0 || !doc.body) return 0;
 
     let tagged = 0;
@@ -104,6 +168,21 @@
       if (el.closest('#__autodom-host, [data-autodom-ui="true"], table')) continue;
       if (typeof win.getComputedStyle !== 'function') continue;
       const cs = win.getComputedStyle(el);
+
+      // Direct non-form container wrapping an overflowing wide table becomes a dedicated touch-scroll wrapper
+      const tag = el.tagName.toLowerCase();
+      if (tag === 'div' || tag === 'section' || tag === 'article') {
+        const directTable = el.querySelector(':scope > table');
+        if (directTable) {
+          const tblRect = typeof directTable.getBoundingClientRect === 'function' ? directTable.getBoundingClientRect() : { width: 0 };
+          if (directTable.scrollWidth > vw + 1 || tblRect.width > vw + 1) {
+            el.setAttribute(FIT_ATTR, 'table-scroll');
+            tagged++;
+            continue;
+          }
+        }
+      }
+
       const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 0 };
       const minW = parseFloat(cs.minWidth) || 0;
       const declaredW = parseFloat(el.style && el.style.width) || 0;
@@ -124,7 +203,38 @@
     return tagged;
   }
 
-  function applyFitMobile(doc = document) {
+  function bindMobileResizeRefit(doc) {
+    const win = doc && doc.defaultView;
+    if (!win || doc.__autodomFitResizeCleanup) return;
+    let lastW = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || 0;
+    let timer = null;
+    const schedule = () => {
+      const nextW = win.innerWidth || (doc.documentElement && doc.documentElement.clientWidth) || 0;
+      if (nextW <= 0 || nextW === lastW) return;
+      lastW = nextW;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => {
+        timer = null;
+        if (doc.getElementById(STYLE_ID)) {
+          applyFitMobile(doc);
+        }
+      }, 40);
+    };
+    win.addEventListener('resize', schedule);
+    let ro = null;
+    if (typeof win.ResizeObserver === 'function' && doc.documentElement) {
+      ro = new win.ResizeObserver(schedule);
+      ro.observe(doc.documentElement);
+    }
+    doc.__autodomFitResizeCleanup = () => {
+      win.removeEventListener('resize', schedule);
+      if (ro) ro.disconnect();
+      if (timer) clearTimeout(timer);
+      doc.__autodomFitResizeCleanup = null;
+    };
+  }
+
+  function applyFitMobile(doc = document, options = {}) {
     if (!doc || !doc.documentElement) return { applied: false };
 
     const meta = saveOriginalViewportMeta(doc);
@@ -132,7 +242,15 @@
       meta.setAttribute('content', 'width=device-width, initial-scale=1.0');
     }
 
+    // Temporarily clear prior fit rules & attributes so true content overflow is re-measured cleanly at current viewport
     let style = doc.getElementById(STYLE_ID);
+    if (style) style.textContent = '';
+    for (const prevEl of doc.querySelectorAll(`[${FIT_ATTR}]`)) {
+      prevEl.removeAttribute(FIT_ATTR);
+    }
+
+    const taggedContainers = tagOverflowingContainers(doc, options.viewportWidth || 0);
+
     if (!style) {
       style = doc.createElement('style');
       style.id = STYLE_ID;
@@ -141,17 +259,43 @@
     }
     style.textContent = FIT_MOBILE_CSS;
 
-    const taggedContainers = tagOverflowingContainers(doc);
-    return { applied: true, mode: 'fit_mobile', taggedContainers };
+    const { topHeaderHeight, bottomFooterHeight } = measureFixedBars(doc);
+
+    if (doc.body && bottomFooterHeight > 0) {
+      doc.documentElement.style.setProperty('--autodom-body-footer-pad', `${bottomFooterHeight + 20}px`);
+      doc.body.setAttribute(FOOTER_PAD_ATTR, '1');
+    } else if (doc.body) {
+      doc.documentElement.style.removeProperty('--autodom-body-footer-pad');
+      doc.body.removeAttribute(FOOTER_PAD_ATTR);
+    }
+
+    bindMobileResizeRefit(doc);
+
+    return {
+      applied: true,
+      mode: 'fit_mobile',
+      taggedContainers,
+      topHeaderHeight,
+      bottomFooterHeight,
+    };
   }
 
   function removeFitMobile(doc = document) {
     if (!doc) return false;
+    if (doc.__autodomFitResizeCleanup) {
+      doc.__autodomFitResizeCleanup();
+    }
     const style = doc.getElementById(STYLE_ID);
     if (style) style.remove();
     const tagged = doc.querySelectorAll(`[${FIT_ATTR}]`);
     for (const el of tagged) {
       el.removeAttribute(FIT_ATTR);
+    }
+    if (doc.body) {
+      doc.body.removeAttribute(FOOTER_PAD_ATTR);
+    }
+    if (doc.documentElement) {
+      doc.documentElement.style.removeProperty('--autodom-body-footer-pad');
     }
     restoreOriginalViewportMeta(doc);
     return true;
@@ -159,12 +303,20 @@
 
   function applyDesktopViewport(doc = document, width = 1280) {
     if (!doc || !doc.documentElement) return { applied: false };
-    // First remove mobile CSS rules without restoring meta, then save/set desktop width
+    if (doc.__autodomFitResizeCleanup) {
+      doc.__autodomFitResizeCleanup();
+    }
     const style = doc.getElementById(STYLE_ID);
     if (style) style.remove();
     const tagged = doc.querySelectorAll(`[${FIT_ATTR}]`);
     for (const el of tagged) {
       el.removeAttribute(FIT_ATTR);
+    }
+    if (doc.body) {
+      doc.body.removeAttribute(FOOTER_PAD_ATTR);
+    }
+    if (doc.documentElement) {
+      doc.documentElement.style.removeProperty('--autodom-body-footer-pad');
     }
 
     const meta = saveOriginalViewportMeta(doc);
@@ -177,6 +329,7 @@
   return {
     STYLE_ID,
     FIT_MOBILE_CSS,
+    measureFixedBars,
     applyFitMobile,
     removeFitMobile,
     applyDesktopViewport,

@@ -169,3 +169,44 @@ test('renderChromeControlPill renders <=44px exit pill and attachScrollChromeWat
     delete globalThis.__autodomHudCallback;
   }
 });
+
+test('floating pills clear fixed headers/footers and suppress resize-induced scroll jitter', () => {
+  const dom = new JSDOM(`
+    <html>
+      <body style="height:2000px">
+        <header id="hdr" style="position:fixed;top:0;left:0;right:0;height:52px;"></header>
+        <footer id="ftr" style="position:fixed;bottom:0;left:0;right:0;height:40px;"></footer>
+      </body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  Object.defineProperty(dom.window, 'innerWidth', { value: 360, configurable: true });
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+  doc.getElementById('hdr').getBoundingClientRect = () => ({ left: 0, right: 360, top: 0, bottom: 52, width: 360, height: 52 });
+  doc.getElementById('ftr').getBoundingClientRect = () => ({ left: 0, right: 360, top: 760, bottom: 800, width: 360, height: 40 });
+
+  renderChromeControlPill({ immersive: true }, doc);
+  const host = doc.getElementById(HOST_ID);
+  assert.equal(host.style.getPropertyValue('--autodom-page-header-h'), '52px');
+  assert.equal(host.style.getPropertyValue('--autodom-page-footer-h'), '40px');
+  const css = host.shadowRoot.querySelector('style').textContent;
+  assert.match(css, /\.immersive-pill[\s\S]*bottom:\s*calc\(/);
+  assert.match(css, /var\(--autodom-page-footer-h/);
+  assert.match(css, /\.chrome-reveal-strip[\s\S]*left:\s*34%/);
+
+  // Scroll watcher should ignore post-resize jitter while scrolled down
+  const events = [];
+  globalThis.__autodomHudCallback = (action, payload) => events.push({ action, payload });
+  try {
+    let curY = 200;
+    Object.defineProperty(dom.window, 'scrollY', { get: () => curY, configurable: true });
+    const cleanup = attachScrollChromeWatcher(doc);
+    dom.window.dispatchEvent(new dom.window.Event('resize'));
+    curY = 140; // phantom upward delta caused by resize reflow while still far from top
+    dom.window.dispatchEvent(new dom.window.Event('scroll'));
+    assert.equal(events.length, 0);
+    cleanup();
+  } finally {
+    delete globalThis.__autodomHudCallback;
+  }
+});

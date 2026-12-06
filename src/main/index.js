@@ -158,32 +158,88 @@ function emitStateUpdate() {
   sendToShell('shell:state-updated', getShellState());
 }
 
-function layoutActiveTab() {
+let layoutAnimTimer = null;
+let lastLayoutBounds = null;
+let lastWidthViewportTimer = null;
+let shellViewportSize = null;
+
+function layoutActiveTab({ animate = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (layoutAnimTimer) {
+    clearInterval(layoutAnimTimer);
+    layoutAnimTimer = null;
+  }
+  const prevWidth = lastLayoutBounds ? lastLayoutBounds.width : null;
   const [width, height] = mainWindow.getContentSize();
   const isMobile = width < 768;
   const hideChromeBars = (immersiveMode || (isMobile && chromeAutoHidden)) && !drawerOpen && !overlayOpen;
   const effectiveTop = hideChromeBars ? 0 : chromeHeight;
   const effectiveBottom = hideChromeBars ? 0 : (isMobile ? bottomInset : 0);
   const rightMargin = !isMobile && drawerOpen ? drawerWidth : 0;
-  const bounds = {
+  const targetBounds = {
     x: 0,
     y: effectiveTop,
     width: Math.max(120, width - rightMargin),
     height: Math.max(0, height - effectiveTop - effectiveBottom),
   };
 
+  const activeTab = activeTabId ? tabs.get(activeTabId) : null;
   for (const tab of tabs.values()) {
-    if (tab.id === activeTabId) {
-      if (overlayOpen || bounds.height < 24) {
-        tab.view.setVisible(false);
-      } else {
-        tab.view.setVisible(true);
-        tab.view.setBounds(bounds);
-      }
-    } else {
+    if (tab.id !== activeTabId) {
       tab.view.setVisible(false);
     }
+  }
+  if (!activeTab) return;
+
+  if (overlayOpen || targetBounds.height < 24) {
+    activeTab.view.setVisible(false);
+    lastLayoutBounds = { ...targetBounds };
+    return;
+  }
+
+  activeTab.view.setVisible(true);
+  if (
+    animate &&
+    lastLayoutBounds &&
+    lastLayoutBounds.width === targetBounds.width &&
+    (lastLayoutBounds.y !== targetBounds.y || lastLayoutBounds.height !== targetBounds.height)
+  ) {
+    const start = { ...lastLayoutBounds };
+    const startAt = Date.now();
+    const duration = 150;
+    layoutAnimTimer = setInterval(() => {
+      if (!mainWindow || mainWindow.isDestroyed() || activeTab.view.webContents.isDestroyed()) {
+        clearInterval(layoutAnimTimer);
+        layoutAnimTimer = null;
+        return;
+      }
+      const rawT = Math.min(1, (Date.now() - startAt) / duration);
+      const t = 1 - Math.pow(1 - rawT, 3);
+      const cur = {
+        x: targetBounds.x,
+        y: Math.round(start.y + (targetBounds.y - start.y) * t),
+        width: targetBounds.width,
+        height: Math.round(start.height + (targetBounds.height - start.height) * t),
+      };
+      activeTab.view.setBounds(cur);
+      lastLayoutBounds = cur;
+      if (rawT >= 1) {
+        clearInterval(layoutAnimTimer);
+        layoutAnimTimer = null;
+      }
+    }, 16);
+  } else {
+    activeTab.view.setBounds(targetBounds);
+    lastLayoutBounds = { ...targetBounds };
+  }
+
+  if (prevWidth !== null && prevWidth !== targetBounds.width) {
+    if (lastWidthViewportTimer) clearTimeout(lastWidthViewportTimer);
+    lastWidthViewportTimer = setTimeout(() => {
+      lastWidthViewportTimer = null;
+      const cur = activeTabId ? tabs.get(activeTabId) : null;
+      if (cur) applyViewportMode(cur);
+    }, 80);
   }
 }
 
@@ -465,12 +521,14 @@ async function applyViewportMode(tab) {
   if (!tab || tab.view.webContents.isDestroyed()) return;
   const wc = tab.view.webContents;
   const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+  const boundsW = tab.view && typeof tab.view.getBounds === 'function' ? tab.view.getBounds().width : 0;
+  const targetW = boundsW > 0 ? boundsW : winWidth;
   try {
     if (!tab.desktopMode) {
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
-          return globalThis.__AutoDomViewportFit.applyFitMobile(document);
+          return globalThis.__AutoDomViewportFit.applyFitMobile(document, { viewportWidth: ${JSON.stringify(targetW)} });
         })();
       `);
     } else if (winWidth < 768) {
@@ -939,6 +997,9 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
       sandbox: true,
     },
   });
+  if (typeof view.setBackgroundColor === 'function') {
+    view.setBackgroundColor('#ffffff');
+  }
 
   const targetUrl = normalizeNavigationUrl(initialUrl, demoServer.baseUrl);
   const defaultDesktop = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] >= 768 : true;
@@ -1250,7 +1311,15 @@ function registerIpcHandlers() {
     const nextTop = Math.round(Number(insets.top ?? chromeHeight));
     const nextBottom = Math.round(Number(insets.bottom ?? 0));
     const nextOverlay = Boolean(insets.overlayOpen);
+    const nextW = Math.round(Number(insets.width || 0));
+    const nextH = Math.round(Number(insets.height || 0));
     let changed = false;
+    if (nextW >= 240 && nextH >= 240) {
+      if (!shellViewportSize || shellViewportSize.width !== nextW || shellViewportSize.height !== nextH) {
+        shellViewportSize = { width: nextW, height: nextH };
+        changed = true;
+      }
+    }
     if (nextTop >= 0 && nextTop <= 360 && nextTop !== chromeHeight) {
       chromeHeight = nextTop;
       changed = true;
@@ -1337,7 +1406,7 @@ function registerIpcHandlers() {
     chromeAutoHidden = false;
     const tab = tabs.get(activeTabId);
     if (tab) await syncChromePillForTab(tab);
-    layoutActiveTab();
+    layoutActiveTab({ animate: true });
     emitStateUpdate();
     return immersiveMode;
   });
@@ -1346,7 +1415,7 @@ function registerIpcHandlers() {
     immersiveMode = false;
     const tab = tabs.get(activeTabId);
     if (tab) await syncChromePillForTab(tab);
-    layoutActiveTab();
+    layoutActiveTab({ animate: true });
     emitStateUpdate();
     return true;
   });
@@ -1778,7 +1847,7 @@ function registerIpcHandlers() {
         if (nextHidden !== chromeAutoHidden) {
           chromeAutoHidden = nextHidden;
           await syncChromePillForTab(tab);
-          layoutActiveTab();
+          layoutActiveTab({ animate: true });
           emitStateUpdate();
         }
       }
@@ -1786,7 +1855,7 @@ function registerIpcHandlers() {
       immersiveMode = false;
       chromeAutoHidden = false;
       await syncChromePillForTab(tab);
-      layoutActiveTab();
+      layoutActiveTab({ animate: true });
       emitStateUpdate();
     } else if (action === 'pauseJob') {
       if (tab.activeJobId) {
@@ -1976,12 +2045,15 @@ async function createAppWindow() {
   DESKTOP_UA = cleanUa;
   configureSession('persist:autodom-browser');
 
+  const isHeadless = process.env.AUTODOM_HEADLESS === '1';
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 320,
     minHeight: 480,
-    show: process.env.AUTODOM_HEADLESS !== '1',
+    ...(isHeadless
+      ? { x: -32000, y: -32000, show: false, skipTaskbar: true, focusable: false, opacity: 0 }
+      : { show: true }),
     title: 'AutoDOM Browser',
     backgroundColor: '#ffffff',
     webPreferences: {
@@ -1990,8 +2062,23 @@ async function createAppWindow() {
       nodeIntegration: false,
     },
   });
+  if (isHeadless && mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.showInactive();
+  }
 
-  mainWindow.on('resize', () => layoutActiveTab());
+  let viewportResizeTimer = null;
+  mainWindow.on('resize', () => {
+    layoutActiveTab();
+    if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
+    viewportResizeTimer = setTimeout(() => {
+      viewportResizeTimer = null;
+      const tab = activeTabId ? tabs.get(activeTabId) : null;
+      if (tab) {
+        applyViewportMode(tab);
+        syncChromePillForTab(tab);
+      }
+    }, 80);
+  });
   mainWindow.on('show', () => layoutActiveTab());
   mainWindow.on('closed', () => {
     mainWindow = null;

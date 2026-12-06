@@ -40,7 +40,7 @@ html, body {
   height: 100svh;
   height: 100dvh;
   max-height: 100dvh;
-  background: var(--bg-canvas);
+  background: #ffffff;
   color: var(--text-main);
   font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   font-size: 13px;
@@ -62,6 +62,8 @@ html, body {
   flex-direction: column;
   position: relative;
   padding-top: env(safe-area-inset-top, 0px);
+  transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+  will-change: transform, opacity;
 }
 .chrome-header.is-private,
 .chrome-header.is-private .nav-bar,
@@ -75,9 +77,20 @@ html, body {
 .chrome-header.is-private .omnibox { background: #2d2742; }
 .chrome-header.is-private #url-input { color: #ffffff; }
 .chrome-header.is-private .tabs-count-btn { border-color: #6d28d9; color: #ddd6fe; background: #2d2742; }
-.chrome-header.chrome-hidden,
+.chrome-header.chrome-hidden {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 30;
+  transform: translateY(-100%);
+  opacity: 0;
+  pointer-events: none;
+}
 .mobile-thumb-bar.chrome-hidden {
-  display: none !important;
+  transform: translateY(100%);
+  opacity: 0;
+  pointer-events: none;
 }
 
 .tab-strip {
@@ -647,10 +660,11 @@ html, body {
 
 .viewport-placeholder {
   flex: 1;
+  width: 100%;
   display: flex;
   align-items: center;
   justify-content: center;
-  background: var(--bg-canvas);
+  background: #ffffff;
   color: var(--text-muted);
   font-size: 13px;
 }
@@ -1179,7 +1193,16 @@ html, body {
 
 /* Mobile & Android Responsive Layout (< 768px) */
 @media (max-width: 767px) {
-  .chrome-header { min-height: 0; height: auto; z-index: 20; }
+  .chrome-header {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    width: 100%;
+    min-height: 0;
+    height: auto;
+    z-index: 30;
+  }
   .tab-strip { display: none; }
   .desktop-only-btn,
   #btn-bookmark-star { display: none !important; }
@@ -1291,9 +1314,12 @@ html, body {
     left: 0;
     right: 0;
     bottom: 0;
+    width: 100%;
     z-index: 30;
     height: calc(50px + env(safe-area-inset-bottom, 0px));
     min-height: calc(50px + env(safe-area-inset-bottom, 0px));
+    transition: transform 0.16s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.14s ease;
+    will-change: transform, opacity;
   }
   .mobile-thumb-bar.hidden { display: none; }
 

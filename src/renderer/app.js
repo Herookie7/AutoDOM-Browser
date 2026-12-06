@@ -303,7 +303,7 @@ for (const row of autodom.data) {
           els.hubMenuViewportSlot.append(els.viewportToggle);
         }
       }
-      const hideBar = Boolean(shellState?.drawerOpen) || chromeHidden || !els.browserHub.classList.contains('hidden');
+      const hideBar = Boolean(shellState?.drawerOpen) || !els.browserHub.classList.contains('hidden');
       els.mobileThumbBar.classList.toggle('hidden', hideBar);
       els.mobileThumbBar.classList.toggle('chrome-hidden', chromeHidden);
       if (lastViewportIsMobile !== true) {

@@ -1,5 +1,6 @@
 package com.autodom.browser
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ClipData
@@ -13,6 +14,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
@@ -100,6 +102,7 @@ class MainActivity : Activity() {
     private var immersiveMode = false
     private var chromeAutoHidden = false
     private var overlayOpen = false
+    private var chromeAnimator: ValueAnimator? = null
     private var pendingSaveCredential: JSONObject? = null
 
     private val evalCallbacks = ConcurrentHashMap<Int, (Boolean, String, String) -> Unit>()
@@ -141,7 +144,7 @@ class MainActivity : Activity() {
         demoServer = LocalDemoServer().also { it.start() }
 
         rootContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F5F6F8"))
+            setBackgroundColor(Color.WHITE)
         }
 
         shellWebView = WebView(this).apply {
@@ -168,7 +171,9 @@ class MainActivity : Activity() {
             }
         }
 
-        pageContainer = FrameLayout(this)
+        pageContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.WHITE)
+        }
 
         rootContainer.addView(
             shellWebView,
@@ -180,6 +185,17 @@ class MainActivity : Activity() {
         )
 
         setContentView(rootContainer)
+        rootContainer.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, or, ob ->
+            if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
+                uiHandler.post {
+                    updateLayoutBounds()
+                    activeTabId?.let { tabs[it] }?.let {
+                        applyViewportMode(it)
+                        syncChromePillForTab(it)
+                    }
+                }
+            }
+        }
         updateLayoutBounds()
 
         shellWebView.loadUrl("file:///android_asset/autodom/renderer/index.html")
@@ -223,7 +239,7 @@ class MainActivity : Activity() {
             immersiveMode = false
             chromeAutoHidden = false
             activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
-            updateLayoutBounds()
+            updateLayoutBounds(animateChrome = true)
             emitStateUpdate()
             return
         }
@@ -268,14 +284,14 @@ class MainActivity : Activity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun applyPageWebSettings(tab: TabState) {
+    private fun applyPageWebSettings(tab: TabState, resetScale: Boolean = false) {
         val s = tab.webView.settings
         s.javaScriptEnabled = true
         s.domStorageEnabled = true
         s.databaseEnabled = true
         s.allowFileAccess = true
         s.useWideViewPort = true
-        s.loadWithOverviewMode = true
+        s.loadWithOverviewMode = tab.desktopMode
         s.setSupportZoom(true)
         s.builtInZoomControls = true
         s.displayZoomControls = false
@@ -286,7 +302,10 @@ class MainActivity : Activity() {
         val allowThirdParty = !tab.isPrivate &&
             !(shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("isolateThirdParty", true))
         CookieManager.getInstance().setAcceptThirdPartyCookies(tab.webView, allowThirdParty)
-        tab.webView.setInitialScale(0)
+        tab.webView.setBackgroundColor(Color.WHITE)
+        tab.webView.scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+        tab.webView.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+        if (resetScale) tab.webView.setInitialScale(0)
     }
 
     private fun syncChromePillForTab(tab: TabState) {
@@ -350,7 +369,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun updateLayoutBounds() {
+    private fun updateLayoutBounds(animateChrome: Boolean = false) {
         val density = resources.displayMetrics.density
         val hideChrome = (immersiveMode || chromeAutoHidden) && !drawerOpen && !overlayOpen
         val topPx = if (hideChrome) 0 else Math.round(chromeHeightDp * density)
@@ -360,18 +379,44 @@ class MainActivity : Activity() {
             (drawerOpen && drawerSnap == "full") ||
             (rootH > 0 && (rootH - topPx - bottomPx) < Math.round(48 * density))
 
-        val lp = FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        ).apply {
-            topMargin = topPx
-            bottomMargin = bottomPx
-        }
-        pageContainer.layoutParams = lp
-        pageContainer.visibility = if (hidePage) View.GONE else View.VISIBLE
+        chromeAnimator?.cancel()
+        chromeAnimator = null
 
+        val currentLp = pageContainer.layoutParams as? FrameLayout.LayoutParams
+        val startTop = currentLp?.topMargin ?: topPx
+        val startBottom = currentLp?.bottomMargin ?: bottomPx
+
+        pageContainer.visibility = if (hidePage) View.GONE else View.VISIBLE
         for (tab in tabs.values) {
             tab.webView.visibility = if (tab.id == activeTabId) View.VISIBLE else View.GONE
+        }
+
+        if (animateChrome && !hidePage && rootH > 0 && (startTop != topPx || startBottom != bottomPx)) {
+            chromeAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 160L
+                interpolator = DecelerateInterpolator()
+                addUpdateListener { anim ->
+                    val frac = anim.animatedValue as Float
+                    val lp = FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT
+                    ).apply {
+                        topMargin = Math.round(startTop + (topPx - startTop) * frac)
+                        bottomMargin = Math.round(startBottom + (bottomPx - startBottom) * frac)
+                    }
+                    pageContainer.layoutParams = lp
+                }
+                start()
+            }
+        } else {
+            val lp = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ).apply {
+                topMargin = topPx
+                bottomMargin = bottomPx
+            }
+            pageContainer.layoutParams = lp
         }
     }
 
@@ -422,7 +467,7 @@ class MainActivity : Activity() {
             isPrivate = isPrivate,
             containerId = effContainer
         )
-        applyPageWebSettings(tab)
+        applyPageWebSettings(tab, resetScale = true)
         tabs[id] = tab
         tabOrder.add(id)
 
@@ -1333,7 +1378,7 @@ class MainActivity : Activity() {
                             immersiveMode = JSONObject("{\"v\":${payload ?: "false"}}").optBoolean("v", false)
                             chromeAutoHidden = false
                             activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
-                            updateLayoutBounds()
+                            updateLayoutBounds(animateChrome = true)
                             emitStateUpdate()
                             resolveShellRequest(reqId, null, immersiveMode.toString())
                         }
@@ -1341,7 +1386,7 @@ class MainActivity : Activity() {
                             chromeAutoHidden = false
                             immersiveMode = false
                             activeTabId?.let { tabs[it] }?.let { syncChromePillForTab(it) }
-                            updateLayoutBounds()
+                            updateLayoutBounds(animateChrome = true)
                             emitStateUpdate()
                             resolveShellRequest(reqId, null, "true")
                         }
@@ -1351,7 +1396,7 @@ class MainActivity : Activity() {
                                 resolveShellRequest(reqId, null, "false")
                             } else {
                                 tab.desktopMode = !tab.desktopMode
-                                applyPageWebSettings(tab)
+                                applyPageWebSettings(tab, resetScale = true)
                                 tab.webView.reload()
                                 emitStateUpdate()
                                 resolveShellRequest(reqId, null, tab.desktopMode.toString())
@@ -1365,7 +1410,7 @@ class MainActivity : Activity() {
                             } else {
                                 if (tab.desktopMode != wantDesktop) {
                                     tab.desktopMode = wantDesktop
-                                    applyPageWebSettings(tab)
+                                    applyPageWebSettings(tab, resetScale = true)
                                     tab.webView.reload()
                                     emitStateUpdate()
                                 } else {
@@ -1961,7 +2006,7 @@ class MainActivity : Activity() {
                             if (nextHidden != chromeAutoHidden) {
                                 chromeAutoHidden = nextHidden
                                 syncChromePillForTab(tab)
-                                updateLayoutBounds()
+                                updateLayoutBounds(animateChrome = true)
                                 emitStateUpdate()
                             }
                         }
@@ -1970,7 +2015,7 @@ class MainActivity : Activity() {
                         immersiveMode = false
                         chromeAutoHidden = false
                         syncChromePillForTab(tab)
-                        updateLayoutBounds()
+                        updateLayoutBounds(animateChrome = true)
                         emitStateUpdate()
                     }
                     "pauseJob" -> {

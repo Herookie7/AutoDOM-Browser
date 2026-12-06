@@ -9,13 +9,12 @@
     const isMobile = window.innerWidth < 768;
 
     const overlayOpen = Boolean(hub && !hub.classList.contains('hidden'));
-    const chromeHidden = hdr && hdr.classList.contains('chrome-hidden');
-    const top = hdr && !chromeHidden ? Math.ceil(hdr.getBoundingClientRect().height) : 0;
+    const top = hdr ? Math.ceil(hdr.getBoundingClientRect().height) : 0;
     let bottom = 0;
 
     if (isMobile) {
       const drawerVisible = drawer && !drawer.classList.contains('collapsed');
-      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden') && !thumbBar.classList.contains('chrome-hidden');
+      const thumbVisible = thumbBar && !thumbBar.classList.contains('hidden');
       if (drawerVisible) {
         bottom = Math.ceil(drawer.getBoundingClientRect().height);
       } else if (thumbVisible) {
@@ -26,6 +25,8 @@
     return {
       top: Math.max(0, top),
       bottom: Math.max(0, bottom),
+      width: window.innerWidth,
+      height: window.innerHeight,
       isMobile,
       overlayOpen,
     };
@@ -41,7 +42,7 @@
 
       const push = () => {
         const insets = measureShellInsets();
-        const key = `${insets.top}:${insets.bottom}:${insets.isMobile}:${insets.overlayOpen}`;
+        const key = `${insets.top}:${insets.bottom}:${insets.width}x${insets.height}:${insets.isMobile}:${insets.overlayOpen}`;
         if (key !== lastKey) {
           lastKey = key;
           reportFn(insets);

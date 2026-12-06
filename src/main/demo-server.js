@@ -177,6 +177,12 @@ function startDemoServer(options = {}) {
       return;
     }
 
+    if (pathname === '/portal/mobile-wide') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(renderMobileWidePortal(students));
+      return;
+    }
+
     if (pathname.startsWith('/files/')) {
       const cookieHeader = String(req.headers.cookie || '');
       if (!cookieHeader.includes('autodom_sess=portal_token_42')) {
@@ -871,6 +877,124 @@ function renderFilesPortal() {
       <a class="btn" href="https://ads.doubleclick.net/click">Sponsored Ad Button</a>
     </ins>
   </div>
+</body>
+</html>`;
+}
+
+function renderMobileWidePortal(students) {
+  const rowsHtml = students
+    .concat(
+      Array.from({ length: 6 }, (_, i) => ({
+        roll: `CS20${i + 1}`,
+        name: `Student Sample ${i + 1}`,
+        grade: 'Pending',
+      }))
+    )
+    .map(
+      (s, idx) => `
+      <tr>
+        <td>${idx + 1}</td>
+        <td>${escapeHtml(s.roll)}</td>
+        <td>${escapeHtml(s.name)}</td>
+        <td>B.Tech Computer Science</td>
+        <td>Semester VI</td>
+        <td><input type="number" name="wide_${escapeHtml(s.roll)}_mid" value="" placeholder="0-40" style="width:90px;" /></td>
+        <td><input type="number" name="wide_${escapeHtml(s.roll)}_end" value="" placeholder="0-60" style="width:90px;" /></td>
+        <td><input type="text" name="wide_${escapeHtml(s.roll)}_rem" value="" placeholder="Remarks" style="width:150px;" /></td>
+      </tr>`
+    )
+    .join('');
+
+  return `<!DOCTYPE html>
+<html lang="en" style="background:#18181b;">
+<head>
+  <meta charset="UTF-8" />
+  <title>MEU Legacy Wide Table Portal</title>
+  <style>
+    body { margin: 0; font-family: system-ui, sans-serif; background: #ffffff; color: #14161a; }
+    .meu-header {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 52px;
+      background: #1e293b;
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      z-index: 100;
+    }
+    .meu-menu-btn {
+      background: #334155;
+      color: #ffffff;
+      border: 1px solid #475569;
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .page-wrapper {
+      width: 980px;
+      margin: 0 auto;
+      padding: 66px 14px 18px;
+      background: #ffffff;
+    }
+    .table-card {
+      width: 100%;
+      border: 1px solid #cbd5e1;
+      border-radius: 8px;
+      background: #ffffff;
+    }
+    table.wide-erp {
+      width: 880px;
+      border-collapse: collapse;
+    }
+    table.wide-erp th, table.wide-erp td {
+      padding: 10px 12px;
+      border-bottom: 1px solid #e2e8f0;
+      text-align: left;
+      white-space: nowrap;
+      font-size: 13px;
+    }
+    table.wide-erp th {
+      background: #f8fafc;
+      font-weight: 700;
+    }
+    .gn-footer {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      height: 38px;
+      background: #0f172a;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 12px;
+      z-index: 100;
+    }
+  </style>
+</head>
+<body>
+  <header class="meu-header">
+    <strong>MEU University Portal</strong>
+    <button id="meu-header-menu" class="meu-menu-btn" type="button">Menu</button>
+  </header>
+  <main class="page-wrapper">
+    <h1>Department Practical Marks (Wide Table)</h1>
+    <div class="table-card" id="wide-table-card">
+      <table id="wide-portal-table" class="wide-erp">
+        <thead>
+          <tr><th>#</th><th>Roll No</th><th>Student Name</th><th>Program</th><th>Term</th><th>Midterm</th><th>Endterm</th><th>Remarks</th></tr>
+        </thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+    </div>
+  </main>
+  <footer id="gn-footer" class="gn-footer">© Powered by GNWebSoft Pvt. Ltd.</footer>
 </body>
 </html>`;
 }
