@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const path = require('path');
 
 async function waitFor(predicate, timeoutMs = 10000, stepMs = 80, label = 'condition') {
   const start = Date.now();
@@ -1135,6 +1136,135 @@ async function runElectronSelfTest(ctx) {
     assert.equal(hCheck.listMaxH, 'none');
     await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
   }
+
+  console.log('[E2E] 14. Verifying clean History, Page Files formatting, zero containers, Saved Scripts 1-click Run, Adaptive Injected UI & Session Restore...');
+  // Zero unused container controls
+  const containerNodesCount = await mainWindow.webContents.executeJavaScript(`
+    document.querySelectorAll('#sel-tab-container, #btn-hub-container-tab, #btn-shield-open-work').length
+  `);
+  assert.equal(containerNodesCount, 0, 'Unused container controls must be removed from UI');
+
+  // Localhost/start URLs must not pollute History
+  assert.equal(browserDataStore.searchHistory('127.0.0.1').length, 0, 'Loopback test server URLs must not appear in History');
+
+  // History clean layout & click-to-navigate feedback
+  browserDataStore.recordVisit({ url: `${filesTab.url.replace(/^http:\/\/127\.0\.0\.1:\d+/, 'https://erp.example.edu')}`, title: 'ERP Records Portal', isPrivate: false });
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-browser-menu').click();
+    document.querySelector('.htab[data-hub="history"]').click();
+  `);
+  const histCheck = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const cards = document.querySelectorAll('#hist-list .item-card.clickable-card');
+          if (!cards.length) return null;
+          const sub = cards[0].querySelector('.hist-sub')?.textContent || '';
+          return { count: cards.length, sub };
+        })()
+      `),
+    4000,
+    50,
+    'clean history card rendered'
+  );
+  assert.ok(histCheck.count >= 1);
+  assert.match(histCheck.sub, /erp\.example\.edu/);
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+
+  // Page Files hides raw data:/blob: URI walls cleanly
+  await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.switchTab(${JSON.stringify(filesTab.id)});`);
+  await mainWindow.webContents.executeJavaScript(`
+    document.getElementById('btn-browser-menu').click();
+    document.getElementById('btn-menu-page-files').click();
+  `);
+  const pfCleanSub = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const subs = Array.from(document.querySelectorAll('#pf-list .pf-sub-ellipsis')).map((el) => el.textContent || '');
+          return subs.length ? subs : null;
+        })()
+      `),
+    4000,
+    50,
+    'clean page files list'
+  );
+  assert.ok(pfCleanSub.every((s) => !s.includes('base64,') && !s.startsWith('data:text/')), `Raw data URI should never appear in Page Files UI: ${JSON.stringify(pfCleanSub)}`);
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+
+  // Saved Scripts: Save -> Toggle Auto-Resume -> Edit -> 1-Click Run
+  await mainWindow.webContents.executeJavaScript(`
+    if (document.getElementById('automation-drawer').classList.contains('collapsed')) {
+      document.getElementById('btn-toggle-drawer').click();
+    }
+    document.getElementById('script-input').value = 'await autodom.log("Saved 1-click executed");';
+    document.getElementById('data-input').value = '';
+    document.querySelector('[data-panel="recipes"]').click();
+    document.getElementById('recipe-name').value = 'Quick Script Test';
+    document.getElementById('btn-save-recipe').click();
+  `);
+  await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        document.querySelectorAll('#recipes-list .run-btn').length > 0
+      `),
+    4000,
+    50,
+    'Saved script card rendered'
+  );
+  // Toggle persistent ON/OFF directly on card, then click 1-click Run
+  await mainWindow.webContents.executeJavaScript(`
+    document.querySelector('#recipes-list .persist-toggle-pill').click();
+  `);
+  await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        document.querySelector('#recipes-list .persist-toggle-pill')?.classList.contains('on')
+      `),
+    3000,
+    50,
+    'Auto-Resume toggled directly on saved script card'
+  );
+  await mainWindow.webContents.executeJavaScript(`
+    document.querySelector('#recipes-list .run-btn').click();
+  `);
+  await waitFor(
+    () => (jobStore.listJobs()[0]?.logs || []).some((l) => l.message.includes('Saved 1-click executed')),
+    5000,
+    50,
+    '1-click Run executed saved script'
+  );
+
+  // Adaptive Layout for Injected JS Fixed Floating Panel inside active tab
+  await filesTab.view.webContents.executeJavaScript(`
+    (() => {
+      const box = document.createElement('div');
+      box.id = 'e2e-injected-panel';
+      box.style.cssText = 'position:fixed;bottom:10px;left:12px;right:12px;height:64px;background:#fff;z-index:9999;';
+      const btn = document.createElement('button');
+      btn.textContent = 'Injected Action';
+      box.appendChild(btn);
+      document.body.appendChild(box);
+      return true;
+    })();
+  `);
+  const adapted = await waitFor(
+    async () => {
+      const st = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
+      return st.activeTab && st.activeTab.hasInjectedBottomUi ? st.activeTab : null;
+    },
+    4000,
+    60,
+    'Adaptive layout detected injected JS bottom panel'
+  );
+  assert.equal(adapted.hasInjectedBottomUi, true);
+
+  // Session persistence writes non-private tabs & scroll state to autodom-session.json
+  const sessionFile = path.join(app.getPath('userData'), 'autodom-session.json');
+  assert.ok(fs.existsSync(sessionFile), 'autodom-session.json must exist on disk');
+  const savedSessJson = JSON.parse(fs.readFileSync(sessionFile, 'utf8'));
+  assert.ok(Array.isArray(savedSessJson.tabs) && savedSessJson.tabs.length >= 1);
+  assert.equal(savedSessJson.tabs.some((t) => String(t.url).includes('incognito_check')), false, 'Private tab must never be persisted to session');
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 

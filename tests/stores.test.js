@@ -9,6 +9,7 @@ const path = require('path');
 const { JobStore, computeScopeKey } = require('../src/core/job-store');
 const { RecipeStore } = require('../src/core/recipe-store');
 const { VaultStore, normalizeOrigin } = require('../src/core/vault-store');
+const { SessionStore } = require('../src/core/session-store');
 const { buildAiPrompt } = require('../src/core/prompt-builder');
 
 test('JobStore persists checkpoints atomically across reloads and respects origin/path scope', () => {
@@ -210,4 +211,33 @@ test('VaultStore normalizes origins, upserts credentials, encrypts via codec, an
   assert.equal(store2.deleteCredential(saved2.id), true);
   assert.equal(store2.deleteCredential('missing-id'), false);
   assert.equal(store2.listCredentials().length, 1);
+});
+
+test('SessionStore persists open tabs, scroll offsets, activeJobId, and closed tabs while excluding Private tabs', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-sess-'));
+  const file = path.join(tmpDir, 'session.json');
+
+  const store1 = new SessionStore(file);
+  store1.save({
+    activeTabId: 'tab-b',
+    tabs: [
+      { id: 'tab-a', url: 'https://erp.edu/marks', title: 'Marks', desktopMode: false, scrollX: 0, scrollY: 420, activeJobId: 'job-9' },
+      { id: 'tab-b', url: 'https://docs.org/guide', title: 'Guide', desktopMode: true, scrollX: 12, scrollY: 950, activeJobId: null },
+      { id: 'tab-priv', url: 'https://secret.bank/', title: 'Secret', isPrivate: true, scrollY: 300 },
+    ],
+    closedTabs: [
+      { url: 'https://closed.example.com/', title: 'Closed', desktopMode: false, isPrivate: false },
+      { url: 'https://priv.example.com/', title: 'SecretClosed', desktopMode: false, isPrivate: true },
+    ],
+  });
+
+  const reloaded = new SessionStore(file).load();
+  assert.equal(reloaded.tabs.length, 2);
+  assert.equal(reloaded.activeTabId, 'tab-b');
+  assert.equal(reloaded.tabs[0].id, 'tab-a');
+  assert.equal(reloaded.tabs[0].scrollY, 420);
+  assert.equal(reloaded.tabs[0].activeJobId, 'job-9');
+  assert.equal(reloaded.tabs[1].desktopMode, true);
+  assert.equal(reloaded.closedTabs.length, 1);
+  assert.equal(reloaded.closedTabs[0].url, 'https://closed.example.com/');
 });

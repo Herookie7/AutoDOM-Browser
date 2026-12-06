@@ -130,3 +130,29 @@ test('applyFitMobile configures wide table scroll container, fills 100% width, a
   assert.equal(doc.body.hasAttribute('data-autodom-fit-footer'), false);
   assert.equal(doc.documentElement.style.getPropertyValue('--autodom-body-footer-pad'), '');
 });
+
+test('applyFitMobile constrains oversized injected fixed floating panels cleanly without clipping controls', () => {
+  const dom = new JSDOM(`
+    <!DOCTYPE html>
+    <html>
+      <body>
+        <div id="injected-modal" style="position:fixed;top:12px;right:0;width:440px;height:785px;">
+          <input type="file" id="injected-file" />
+          <button type="button">Upload</button>
+        </div>
+      </body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  Object.defineProperty(dom.window, 'innerWidth', { value: 360, configurable: true });
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+  doc.getElementById('injected-modal').getBoundingClientRect = () => ({
+    left: -80, right: 360, top: 12, bottom: 797, width: 440, height: 785,
+  });
+
+  applyFitMobile(doc);
+  assert.equal(doc.getElementById('injected-modal').getAttribute('data-autodom-fit'), 'floating-panel');
+  const css = doc.getElementById(STYLE_ID).textContent;
+  assert.match(css, /\[data-autodom-fit="floating-panel"\]/);
+  assert.match(css, /overflow-y:\s*auto\s*!important/);
+});

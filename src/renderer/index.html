@@ -51,7 +51,7 @@
 
       <form id="url-form" class="url-form">
         <div class="omnibox">
-          <span id="url-origin-badge" class="omnibox-badge" title="Session / Security">LOCAL</span>
+          <span id="url-origin-badge" class="omnibox-badge" title="Session / Security">START</span>
           <input
             id="url-input"
             type="text"
@@ -164,7 +164,7 @@
             Jobs
             <span id="job-tab-badge" class="tab-badge hidden">0</span>
           </button>
-          <button class="dtab" data-panel="recipes" role="tab">Recipes</button>
+          <button class="dtab" data-panel="recipes" role="tab">Saved</button>
           <button class="dtab" data-panel="logins" role="tab">Logins</button>
         </nav>
       </div>
@@ -275,7 +275,7 @@
 
       <!-- SCRIPT & DRY-RUN PANEL -->
       <section id="panel-script" class="drawer-panel">
-        <div class="card-block card-compact">
+        <div id="preset-card" class="card-block card-compact hidden">
           <div class="section-row" style="margin-bottom:0;">
             <span class="group-title">Sandbox Presets</span>
             <div class="btn-row-tight">
@@ -416,21 +416,24 @@
         </div>
       </section>
 
-      <!-- RECIPES PANEL -->
+      <!-- SAVED SCRIPTS PANEL -->
       <section id="panel-recipes" class="drawer-panel">
         <div class="card-block">
-          <h3 class="card-title" style="margin-bottom:8px;">Save Workflow Recipe</h3>
-          <input id="recipe-name" class="input-sm" type="text" placeholder="Workflow name (e.g., Monthly Marks Import)" />
-          <input id="recipe-desc" class="input-sm" type="text" placeholder="Notes or target portal (optional)" style="margin-top:7px;" />
+          <div class="section-row" style="margin-bottom:8px;">
+            <h3 class="card-title" id="recipe-form-title">Save Script to Library</h3>
+            <button id="btn-cancel-recipe-edit" class="btn btn-xs btn-secondary hidden" type="button">Cancel Edit</button>
+          </div>
+          <input id="recipe-name" class="input-sm" type="text" placeholder="Script name (e.g., Portal Auto-Filler)" />
+          <input id="recipe-desc" class="input-sm" type="text" placeholder="Notes or target site pattern (optional)" style="margin-top:7px;" />
           <div class="btn-row" style="margin-top:9px;">
-            <button id="btn-save-recipe" class="btn btn-primary flex-1">Save Recipe</button>
+            <button id="btn-save-recipe" class="btn btn-primary flex-1">Save Script</button>
             <button id="btn-import-recipe" class="btn btn-secondary">Import .json</button>
           </div>
           <input id="recipe-file-input" type="file" accept=".json,application/json" class="hidden" />
         </div>
 
         <div class="panel-group border-none">
-          <h3 class="group-title" style="margin-bottom:8px;">Saved Library</h3>
+          <h3 class="group-title" style="margin-bottom:8px;">Saved Scripts (1-Tap Run)</h3>
           <div id="recipes-list" class="list-stack list-tall"></div>
         </div>
       </section>
@@ -515,20 +518,11 @@
 
       <!-- TAB SWITCHER VIEW -->
       <div id="hub-view-tabs" class="hub-view">
-        <div class="card-block">
-          <div class="btn-row" style="margin-bottom:8px;">
+        <div class="card-block card-compact">
+          <div class="btn-row">
             <button id="btn-hub-new-tab" class="btn btn-primary flex-1" type="button">+ New Tab</button>
             <button id="btn-hub-new-private" class="btn btn-secondary flex-1" type="button">+ Private Tab</button>
             <button id="btn-hub-reopen-tab" class="btn btn-secondary flex-1" type="button">Reopen (<span id="closed-tabs-count">0</span>)</button>
-          </div>
-          <div class="btn-row">
-            <select id="sel-tab-container" class="select-sm flex-1" aria-label="Container session">
-              <option value="work">Container: Work Portal</option>
-              <option value="personal">Container: Personal</option>
-              <option value="faculty-a">Container: Account A</option>
-              <option value="faculty-b">Container: Account B</option>
-            </select>
-            <button id="btn-hub-container-tab" class="btn btn-secondary" type="button">+ Isolated Tab</button>
           </div>
         </div>
         <div id="hub-tabs-list" class="list-stack hub-list"></div>
@@ -646,12 +640,11 @@
         </div>
         <div class="card-block">
           <div class="section-row">
-            <span class="group-title">Active Tab Isolation</span>
-            <span id="shield-session-badge" class="type-tag">Default</span>
+            <span class="group-title">Active Tab Privacy</span>
+            <span id="shield-session-badge" class="type-tag">Standard</span>
           </div>
           <div class="btn-row">
             <button id="btn-shield-open-private" class="btn btn-secondary flex-1" type="button">Open URL in Private Tab</button>
-            <button id="btn-shield-open-work" class="btn btn-secondary flex-1" type="button">Open in Work Container</button>
           </div>
         </div>
       </div>

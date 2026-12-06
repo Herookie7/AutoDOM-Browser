@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const { pathToFileURL } = require('url');
 const {
   app,
   BrowserWindow,
@@ -25,6 +26,7 @@ const { JobStore } = require('../core/job-store');
 const { RecipeStore } = require('../core/recipe-store');
 const { VaultStore } = require('../core/vault-store');
 const { BrowserDataStore } = require('../core/browser-data-store');
+const { SessionStore } = require('../core/session-store');
 const { shouldBlockRequest, isThirdPartyRequest } = require('../core/content-blocker');
 const { canonicalizeDownloadKey, classifyDownloadableResource } = require('../core/download-utils');
 const { DownloadEngine } = require('./download-engine');
@@ -49,12 +51,16 @@ let overlayOpen = false;
 let immersiveMode = false;
 let chromeAutoHidden = false;
 
+const IS_E2E_MODE = process.env.AUTODOM_E2E === '1';
+const START_PAGE_URL = pathToFileURL(path.join(__dirname, '../renderer/start.html')).href;
+
 let mainWindow = null;
 let demoServer = null;
 let jobStore = null;
 let recipeStore = null;
 let vaultStore = null;
 let browserDataStore = null;
+let sessionStore = null;
 let downloadEngine = null;
 
 const tabs = new Map();
@@ -69,12 +75,48 @@ let drawerWidth = 450;
 let drawerSnap = 'half';
 let pendingSaveCredential = null;
 
+function getDefaultHomeUrl() {
+  return IS_E2E_MODE && demoServer ? demoServer.baseUrl : START_PAGE_URL;
+}
+
+function isStartPageUrl(raw) {
+  const u = String(raw || '').trim();
+  if (!u || u === 'autodom://home' || u === 'autodom://start') return true;
+  if (u === START_PAGE_URL) return true;
+  return /^file:.*\/renderer\/start\.html(\?|#|$)/i.test(u);
+}
+
+function persistSessionState() {
+  if (!sessionStore) return;
+  const orderedTabs = tabOrder
+    .map((id) => tabs.get(id))
+    .filter((t) => t && !t.isPrivate)
+    .map((t) => ({
+      id: t.id,
+      url: t.url,
+      title: t.title,
+      desktopMode: t.desktopMode,
+      scrollX: t.scrollX || 0,
+      scrollY: t.scrollY || 0,
+      activeJobId: t.activeJobId || null,
+    }));
+  const activeIsPublic = activeTabId && tabs.get(activeTabId) && !tabs.get(activeTabId).isPrivate;
+  sessionStore.save({
+    tabs: orderedTabs,
+    activeTabId: activeIsPublic ? activeTabId : (orderedTabs[orderedTabs.length - 1]?.id || null),
+    closedTabs,
+  });
+}
+
 function normalizeNavigationUrl(rawInput, homeUrl) {
   const input = String(rawInput || '').trim();
-  if (!input || input === 'autodom://home') return homeUrl;
-  if (input === 'autodom://marks') return `${homeUrl}/portal/marks`;
-  if (input === 'autodom://spa') return `${homeUrl}/portal/spa-form`;
-  if (/^https?:\/\//i.test(input)) return input;
+  const resolvedHome = homeUrl || getDefaultHomeUrl();
+  if (!input || input === 'autodom://home' || input === 'autodom://start') return resolvedHome;
+  if (IS_E2E_MODE && demoServer) {
+    if (input === 'autodom://marks') return `${demoServer.baseUrl}/portal/marks`;
+    if (input === 'autodom://spa') return `${demoServer.baseUrl}/portal/spa-form`;
+  }
+  if (/^(https?|file):\/\//i.test(input)) return input;
   if (/^(localhost|127\.0\.0\.1)(:\d+)?(\/.*)?$/i.test(input)) {
     return `http://${input}`;
   }
@@ -102,7 +144,6 @@ function getShellState() {
       isLoading: t.isLoading,
       desktopMode: t.desktopMode,
       isPrivate: Boolean(t.isPrivate),
-      containerId: t.containerId || 'default',
       canGoBack: t.view.webContents.navigationHistory.canGoBack(),
       canGoForward: t.view.webContents.navigationHistory.canGoForward(),
       hasActiveJob: Boolean(t.activeJobId && jobStore.getJob(t.activeJobId)?.active),
@@ -117,7 +158,8 @@ function getShellState() {
   const isBookmarked = Boolean(activeTab && browserDataStore && browserDataStore.findBookmarkByUrl(activeTab.url));
 
   return {
-    homeUrl: demoServer ? demoServer.baseUrl : '',
+    e2eMode: IS_E2E_MODE,
+    homeUrl: getDefaultHomeUrl(),
     drawerOpen,
     drawerWidth,
     drawerSnap,
@@ -134,7 +176,6 @@ function getShellState() {
           isLoading: activeTab.isLoading,
           desktopMode: activeTab.desktopMode,
           isPrivate: Boolean(activeTab.isPrivate),
-          containerId: activeTab.containerId || 'default',
           xrayVisible: activeTab.xrayVisible,
           lastInspection: activeTab.lastInspection,
           siteCredentialsCount: siteCreds.length,
@@ -142,6 +183,7 @@ function getShellState() {
           blockedPopupsCount: activeTab.blockedPopupsCount || 0,
           shieldsEnabled: activeShields.shieldsEnabled !== false,
           isBookmarked,
+          hasInjectedBottomUi: Boolean(activeTab.injectedUi && activeTab.injectedUi.hasInteractiveBottomUi),
           pageFiles: getTabPageFiles(activeTab),
           pageFilesCount: getTabPageFiles(activeTab).length,
         }
@@ -693,7 +735,6 @@ function configureSession(partitionName) {
         acceptRanges: storedItem ? storedItem.acceptRanges : undefined,
         isPrivate: Boolean(tab && tab.isPrivate),
         partition: partitionName,
-        containerId: (tab && tab.containerId) || 'default',
       })
       .catch(() => {});
   });
@@ -1154,19 +1195,28 @@ async function emergencyStop(targetTabId = null) {
       // ignore if view closed
     }
   }
+  persistSessionState();
   emitStateUpdate();
   sendToShell('autodom:toast', { type: 'warn', message: 'Kill Switch activated — all automation stopped.' });
 }
 
+async function syncStartPageLinks(tab) {
+  if (!tab || tab.view.webContents.isDestroyed() || !isStartPageUrl(tab.url)) return;
+  const pinned = browserDataStore ? browserDataStore.listPinned() : [];
+  const bookmarks = browserDataStore ? browserDataStore.listBookmarks() : [];
+  try {
+    await tab.view.webContents.executeJavaScript(
+      `if (typeof window.__autodomRenderStartLinks === 'function') window.__autodomRenderStartLinks(${JSON.stringify(pinned)}, ${JSON.stringify(bookmarks)});`
+    );
+  } catch {
+    // ignore start page script errors
+  }
+}
+
 function createTab(initialUrl, makeActive = true, opts = {}) {
-  const id = crypto.randomUUID();
+  const id = String(opts.id || '').trim() || crypto.randomUUID();
   const isPrivate = Boolean(opts.isPrivate);
-  const containerId = isPrivate ? `private-${id.slice(0, 6)}` : String(opts.containerId || 'default');
-  const partition = isPrivate
-    ? `autodom-incognito-${id}`
-    : containerId === 'default'
-    ? 'persist:autodom-browser'
-    : `persist:autodom-container-${containerId}`;
+  const partition = isPrivate ? `autodom-incognito-${id}` : 'persist:autodom-browser';
 
   configureSession(partition);
 
@@ -1183,30 +1233,35 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     view.setBackgroundColor('#ffffff');
   }
 
-  const targetUrl = normalizeNavigationUrl(initialUrl, demoServer.baseUrl);
+  const targetUrl = normalizeNavigationUrl(initialUrl, getDefaultHomeUrl());
   const defaultDesktop = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] >= 768 : true;
+  const initScrollX = Math.max(0, Math.round(Number(opts.scrollX) || 0));
+  const initScrollY = Math.max(0, Math.round(Number(opts.scrollY) || 0));
   const tab = {
     id,
     view,
     partition,
     url: targetUrl,
-    title: 'Loading…',
+    title: opts.title || (isStartPageUrl(targetUrl) ? 'Start Page' : 'Loading…'),
     isLoading: true,
     desktopMode: opts.desktopMode !== undefined ? Boolean(opts.desktopMode) : defaultDesktop,
     isPrivate,
-    containerId,
     blockedCount: 0,
     blockedPopupsCount: 0,
     pageFileToken: null,
     xrayVisible: false,
     lastInspection: null,
-    activeJobId: null,
+    activeJobId: opts.activeJobId || null,
     activeRun: null,
     hudToken: null,
     loginToken: null,
     executingJob: false,
     navigatedDuringRun: false,
     resumeTimer: null,
+    scrollX: initScrollX,
+    scrollY: initScrollY,
+    pendingRestoreScroll: initScrollX > 0 || initScrollY > 0 ? { x: initScrollX, y: initScrollY } : null,
+    injectedUi: null,
   };
 
   tabs.set(id, tab);
@@ -1232,7 +1287,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
       sendToShell('autodom:toast', { message: 'Shields blocked a pop-up' });
       return { action: 'deny' };
     }
-    createTab(url, true, { isPrivate: tab.isPrivate, containerId: tab.containerId, desktopMode: tab.desktopMode });
+    createTab(url, true, { isPrivate: tab.isPrivate, desktopMode: tab.desktopMode });
     return { action: 'deny' };
   });
 
@@ -1271,17 +1326,23 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     tab.lastInspection = null;
     tab.blockedCount = 0;
     tab.blockedPopupsCount = 0;
+    tab.injectedUi = null;
+    tab.scrollX = 0;
+    tab.scrollY = 0;
     clearTabPageFiles(tab.id);
+    if (!tab.isPrivate) persistSessionState();
     emitStateUpdate();
   });
 
   wc.on('did-navigate-in-page', (_event, url) => {
     tab.url = url;
+    if (!tab.isPrivate) persistSessionState();
     emitStateUpdate();
   });
 
   wc.on('page-title-updated', (_event, title) => {
     tab.title = title;
+    if (!tab.isPrivate) persistSessionState();
     emitStateUpdate();
   });
 
@@ -1292,18 +1353,31 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
 
   wc.on('did-finish-load', async () => {
     tab.url = wc.getURL();
-    tab.title = wc.getTitle() || tab.url;
+    tab.title = wc.getTitle() || (isStartPageUrl(tab.url) ? 'Start Page' : tab.url);
     if (tab.executingJob) {
       tab.reloadedDuringRun = true;
     }
     if (browserDataStore && !tab.isPrivate) {
       browserDataStore.recordVisit({ url: tab.url, title: tab.title, isPrivate: false });
     }
+    if (isStartPageUrl(tab.url)) {
+      await syncStartPageLinks(tab);
+    }
     await applyViewportMode(tab);
     await syncShieldsCosmetic(tab);
     await scanTabPageFiles(tab.id);
     await syncChromePillForTab(tab);
+    if (tab.pendingRestoreScroll) {
+      const { x, y } = tab.pendingRestoreScroll;
+      tab.pendingRestoreScroll = null;
+      try {
+        await wc.executeJavaScript(`window.scrollTo(${Number(x) || 0}, ${Number(y) || 0});`);
+      } catch {
+        // ignore
+      }
+    }
     tab.isLoading = false;
+    if (!tab.isPrivate) persistSessionState();
     emitStateUpdate();
 
     // Attach login capture & autofill prompt for password forms
@@ -1313,24 +1387,36 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
       // ignore on mid-navigation pages
     }
 
-    // Check if an active Persistent Job should auto-resume on this page!
+    // Check if an active Persistent Job should auto-resume or re-attach on this page
     const matchingJob = jobStore.findActiveJobForTabAndUrl(tab.id, tab.url);
     if (matchingJob && matchingJob.active && matchingJob.persistent) {
       tab.activeJobId = matchingJob.id;
-      jobStore.setStatus(matchingJob.id, 'resuming', {
-        active: true,
-        incrementRunCount: true,
-        currentStep: `Reload detected — resuming from checkpoint (${matchingJob.completedKeys.length} done)…`,
-        logMessage: `↻ Reload detected on ${tab.url}; auto-resuming…`,
-      });
-      await renderPageHud(tab, jobStore.getHudSnapshot(matchingJob.id));
-      emitStateUpdate();
-      sendToShell('autodom:job-updated', jobStore.getJob(matchingJob.id));
-
-      if (tab.executingJob) {
-        tab.pendingResumeJobId = matchingJob.id;
+      if (matchingJob.status === 'paused' || matchingJob.status === 'submit_guard') {
+        if (matchingJob.status === 'submit_guard') {
+          jobStore.setStatus(matchingJob.id, 'paused', {
+            active: true,
+            currentStep: `Paused at checkpoint (${matchingJob.completedKeys.length} done)`,
+          });
+        }
+        await renderPageHud(tab, jobStore.getHudSnapshot(matchingJob.id));
+        emitStateUpdate();
+        sendToShell('autodom:job-updated', jobStore.getJob(matchingJob.id));
       } else {
-        scheduleJobResume(tab, matchingJob.id, 260);
+        jobStore.setStatus(matchingJob.id, 'resuming', {
+          active: true,
+          incrementRunCount: true,
+          currentStep: `Reload detected — resuming from checkpoint (${matchingJob.completedKeys.length} done)…`,
+          logMessage: `↻ Reload detected on ${tab.url}; auto-resuming…`,
+        });
+        await renderPageHud(tab, jobStore.getHudSnapshot(matchingJob.id));
+        emitStateUpdate();
+        sendToShell('autodom:job-updated', jobStore.getJob(matchingJob.id));
+
+        if (tab.executingJob) {
+          tab.pendingResumeJobId = matchingJob.id;
+        } else {
+          scheduleJobResume(tab, matchingJob.id, 260);
+        }
       }
     }
   });
@@ -1343,6 +1429,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
   }
 
   wc.loadURL(targetUrl).catch(() => {});
+  if (!opts.skipSessionSave && !tab.isPrivate) persistSessionState();
   emitStateUpdate();
   return tab;
 }
@@ -1355,7 +1442,6 @@ function closeTab(tabId) {
       url: tab.url,
       title: tab.title,
       desktopMode: tab.desktopMode,
-      containerId: tab.containerId,
       isPrivate: false,
     });
     if (closedTabs.length > 15) closedTabs = closedTabs.slice(0, 15);
@@ -1370,23 +1456,25 @@ function closeTab(tabId) {
   tabOrder = tabOrder.filter((id) => id !== tabId);
 
   if (tabOrder.length === 0) {
-    createTab(demoServer.baseUrl, true);
-  } else if (activeTabId === tabId) {
+    createTab(getDefaultHomeUrl(), true);
+  } else if (activeTabId == tabId) {
     activeTabId = tabOrder[tabOrder.length - 1];
     layoutActiveTab();
     const nextActive = tabs.get(activeTabId);
     if (nextActive) syncChromePillForTab(nextActive);
   }
+  persistSessionState();
   emitStateUpdate();
 }
 
-function switchTab(tabId) {
+function switchTab(tabId, opts = {}) {
   if (!tabs.has(tabId)) return;
   activeTabId = tabId;
   chromeAutoHidden = false;
   layoutActiveTab();
   const tab = tabs.get(activeTabId);
   if (tab) syncChromePillForTab(tab);
+  if (!opts.skipSessionSave) persistSessionState();
   emitStateUpdate();
 }
 
@@ -1523,6 +1611,7 @@ function registerIpcHandlers() {
     tab.desktopMode = !tab.desktopMode;
     tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
     tab.view.webContents.reload();
+    persistSessionState();
     emitStateUpdate();
     return tab.desktopMode;
   });
@@ -1534,6 +1623,7 @@ function registerIpcHandlers() {
       tab.desktopMode = nextDesktop;
       tab.view.webContents.setUserAgent(tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
       tab.view.webContents.reload();
+      persistSessionState();
       emitStateUpdate();
     } else {
       applyViewportMode(tab);
@@ -1541,7 +1631,7 @@ function registerIpcHandlers() {
     return tab.desktopMode;
   });
   ipcMain.handle('shell:new-tab', (_e, url, opts) => {
-    const tab = createTab(url || demoServer.baseUrl, true, opts || {});
+    const tab = createTab(url || getDefaultHomeUrl(), true, opts || {});
     return tab.id;
   });
   ipcMain.handle('shell:close-tab', (_e, tabId) => closeTab(tabId));
@@ -1551,16 +1641,16 @@ function registerIpcHandlers() {
     const prev = closedTabs.shift();
     const tab = createTab(prev.url, true, {
       desktopMode: prev.desktopMode,
-      containerId: prev.containerId,
       isPrivate: prev.isPrivate,
     });
+    persistSessionState();
     return tab.id;
   });
   ipcMain.handle('shell:navigate', (_e, rawUrl) => {
     const tab = tabs.get(activeTabId);
     if (!tab) return;
     chromeAutoHidden = false;
-    const url = normalizeNavigationUrl(rawUrl, demoServer.baseUrl);
+    const url = normalizeNavigationUrl(rawUrl, getDefaultHomeUrl());
     tab.view.webContents.loadURL(url).catch(() => {});
   });
   ipcMain.handle('shell:go-back', () => {
@@ -1680,7 +1770,6 @@ function registerIpcHandlers() {
       dataUrl: item.dataUrl || (stored && stored.dataUrl) || '',
       isPrivate: Boolean(tab && tab.isPrivate),
       partition: (tab && tab.partition) || 'persist:autodom-browser',
-      containerId: (tab && tab.containerId) || 'default',
     };
   };
   ipcMain.handle('browser:downloads-start', async (_e, item = {}) => {
@@ -1814,6 +1903,7 @@ function registerIpcHandlers() {
       persistent: Boolean(payload.persistent),
     });
     tab.activeJobId = job.id;
+    persistSessionState();
     emitStateUpdate();
     sendToShell('autodom:job-updated', job);
     // Start asynchronously so IPC call returns job immediately
@@ -1835,6 +1925,7 @@ function registerIpcHandlers() {
       logMessage: '⏸ Job paused',
     });
     await renderPageHud(tab, jobStore.getHudSnapshot(tab.activeJobId));
+    persistSessionState();
     emitStateUpdate();
     sendToShell('autodom:job-updated', job);
     return job;
@@ -2026,10 +2117,23 @@ function registerIpcHandlers() {
       sendToShell('autodom:xray-selected', payload);
     } else if (action === 'copyText') {
       clipboard.writeText(String(payload?.text || ''));
+    } else if (action === 'scrollPosition') {
+      tab.scrollX = Math.max(0, Math.round(Number(payload?.scrollX) || 0));
+      tab.scrollY = Math.max(0, Math.round(Number(payload?.scrollY) || 0));
+      if (!tab.isPrivate) persistSessionState();
+    } else if (action === 'injectedUiChanged') {
+      tab.injectedUi = payload || null;
+      if (tab.injectedUi && tab.injectedUi.hasInteractiveBottomUi && chromeAutoHidden) {
+        chromeAutoHidden = false;
+        await syncChromePillForTab(tab);
+        layoutActiveTab({ animate: true });
+      }
+      if (tab.id === activeTabId) emitStateUpdate();
     } else if (action === 'scrollChrome') {
       const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+      const keepChromeForInjectedUi = Boolean(tab.injectedUi && tab.injectedUi.hasInteractiveBottomUi);
       if (winWidth < 768 && !immersiveMode && !drawerOpen && !overlayOpen) {
-        const nextHidden = Boolean(payload?.hidden);
+        const nextHidden = keepChromeForInjectedUi ? false : Boolean(payload?.hidden);
         if (nextHidden !== chromeAutoHidden) {
           chromeAutoHidden = nextHidden;
           await syncChromePillForTab(tab);
@@ -2187,21 +2291,19 @@ async function createAppWindow() {
   recipeStore = new RecipeStore(path.join(userDataDir, 'autodom-recipes.json'));
   vaultStore = new VaultStore(path.join(userDataDir, 'autodom-vault.json'), createVaultCodec());
   browserDataStore = new BrowserDataStore(path.join(userDataDir, 'autodom-browser-data.json'));
+  sessionStore = new SessionStore(path.join(userDataDir, 'autodom-session.json'));
   const downloadsDir = process.env.AUTODOM_DOWNLOADS_DIR || app.getPath('downloads');
   downloadEngine = new DownloadEngine({
     browserDataStore,
     downloadsDir,
-    getRequestHeaders: async ({ url, referer, isPrivate, partition, containerId }) => {
+    getRequestHeaders: async ({ url, referer, isPrivate, partition }) => {
       let targetPartition = partition;
       if (!targetPartition) {
         if (isPrivate) {
           const matchingTab = Array.from(tabs.values()).find((t) => t.isPrivate);
           targetPartition = matchingTab ? matchingTab.partition : '';
         } else {
-          targetPartition =
-            containerId && containerId !== 'default'
-              ? `persist:autodom-container-${containerId}`
-              : 'persist:autodom-browser';
+          targetPartition = 'persist:autodom-browser';
         }
       }
       let cookieHeader = '';
@@ -2224,12 +2326,14 @@ async function createAppWindow() {
     onUpdated: (list) => sendToShell('browser:downloads-updated', list),
     onToast: (t) => sendToShell('autodom:toast', t),
   });
-  demoServer = await startDemoServer({
-    getHomeData: () => ({
-      pinned: browserDataStore ? browserDataStore.listPinned() : [],
-      bookmarks: browserDataStore ? browserDataStore.listBookmarks() : [],
-    }),
-  });
+  if (IS_E2E_MODE) {
+    demoServer = await startDemoServer({
+      getHomeData: () => ({
+        pinned: browserDataStore ? browserDataStore.listPinned() : [],
+        bookmarks: browserDataStore ? browserDataStore.listBookmarks() : [],
+      }),
+    });
+  }
 
   const browserSession = session.fromPartition('persist:autodom-browser');
   const cleanUa = browserSession
@@ -2286,7 +2390,31 @@ async function createAppWindow() {
 
   registerIpcHandlers();
   await mainWindow.loadFile(path.join(__dirname, '../renderer/index.html'));
-  createTab(demoServer.baseUrl, true);
+
+  const savedSession = (!IS_E2E_MODE || process.env.AUTODOM_RESTORE_SESSION === '1') && sessionStore
+    ? sessionStore.load()
+    : { tabs: [], activeTabId: null, closedTabs: [] };
+
+  if (Array.isArray(savedSession.closedTabs) && savedSession.closedTabs.length) {
+    closedTabs = savedSession.closedTabs.slice(0, 15);
+  }
+  if (savedSession.tabs && savedSession.tabs.length > 0) {
+    const targetActiveId = savedSession.activeTabId || savedSession.tabs[savedSession.tabs.length - 1].id;
+    for (const st of savedSession.tabs) {
+      createTab(st.url, st.id === targetActiveId, {
+        id: st.id,
+        title: st.title,
+        desktopMode: st.desktopMode,
+        scrollX: st.scrollX,
+        scrollY: st.scrollY,
+        activeJobId: st.activeJobId,
+        skipSessionSave: true,
+      });
+    }
+    switchTab(targetActiveId, { skipSessionSave: true });
+  } else {
+    createTab(getDefaultHomeUrl(), true);
+  }
 }
 
 app.whenReady().then(async () => {
@@ -2319,7 +2447,12 @@ app.whenReady().then(async () => {
   }
 });
 
+app.on('before-quit', () => {
+  persistSessionState();
+});
+
 app.on('window-all-closed', async () => {
+  persistSessionState();
   if (demoServer) {
     await demoServer.close().catch(() => {});
   }

@@ -6,7 +6,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { BrowserDataStore } = require('../src/core/browser-data-store');
+const { BrowserDataStore, isHistoryExcludedUrl } = require('../src/core/browser-data-store');
 const { shouldBlockRequest, isThirdPartyRequest } = require('../src/core/content-blocker');
 
 test('BrowserDataStore manages bookmarks with folders, search, pinned portals, and toggle', () => {
@@ -49,6 +49,19 @@ test('BrowserDataStore records normal history, ignores Private/Incognito visits,
   // Incognito visit MUST NOT be saved
   const priv = store.recordVisit({ url: 'https://secret.example.com/bank', title: 'Private', isPrivate: true });
   assert.equal(priv, null);
+  assert.equal(store.searchHistory().length, 0);
+
+  // Excludes internal, file, data/blob, and localhost/127.0.0.1 placeholder URLs from History
+  assert.equal(isHistoryExcludedUrl('http://127.0.0.1:41234/portal/marks'), true);
+  assert.equal(isHistoryExcludedUrl('http://localhost:3000/'), true);
+  assert.equal(isHistoryExcludedUrl('file:///android_asset/autodom/renderer/start.html'), true);
+  assert.equal(isHistoryExcludedUrl('autodom://home'), true);
+  assert.equal(isHistoryExcludedUrl('https://portal.example.edu/marks'), false);
+
+  assert.equal(store.recordVisit({ url: 'http://127.0.0.1:41234/', title: 'Local', isPrivate: false }), null);
+  assert.equal(store.recordVisit({ url: 'http://localhost:5173/test', title: 'Dev', isPrivate: false }), null);
+  assert.equal(store.recordVisit({ url: 'file:///tmp/start.html', title: 'Start Page', isPrivate: false }), null);
+  assert.equal(store.recordVisit({ url: 'autodom://start', title: 'Start', isPrivate: false }), null);
   assert.equal(store.searchHistory().length, 0);
 
   // Normal visits persist and search cleanly

@@ -47,9 +47,13 @@ class MainActivity : Activity() {
         var isLoading: Boolean = true,
         var desktopMode: Boolean = false,
         var isPrivate: Boolean = false,
-        var containerId: String = "default",
         var blockedCount: Int = 0,
         var blockedPopupsCount: Int = 0,
+        var hasInjectedBottomUi: Boolean = false,
+        var lastScrollX: Int = 0,
+        var lastScrollY: Int = 0,
+        var pendingRestoreScrollX: Int = 0,
+        var pendingRestoreScrollY: Int = 0,
         var xrayVisible: Boolean = false,
         var lastInspection: JSONObject? = null,
         var activeJobId: String? = null,
@@ -71,11 +75,11 @@ class MainActivity : Activity() {
     private lateinit var shellWebView: WebView
     private lateinit var pageContainer: FrameLayout
 
-    private lateinit var demoServer: LocalDemoServer
     private lateinit var jobStore: AndroidJobStore
     private lateinit var recipeStore: AndroidRecipeStore
     private lateinit var vaultStore: AndroidVaultStore
     private lateinit var browserDataStore: AndroidBrowserDataStore
+    private lateinit var sessionStore: AndroidSessionStore
     private lateinit var downloadEngine: AndroidDownloadEngine
 
     private lateinit var distillerSource: String
@@ -114,6 +118,7 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_FILE_PICKER = 1001
         private const val REQ_EXPORT_RECIPE = 1002
+        private const val START_PAGE_URL = "file:///android_asset/autodom/renderer/start.html"
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -133,6 +138,7 @@ class MainActivity : Activity() {
         recipeStore = AndroidRecipeStore(this)
         vaultStore = AndroidVaultStore(this)
         browserDataStore = AndroidBrowserDataStore(this)
+        sessionStore = AndroidSessionStore(this)
         downloadEngine = AndroidDownloadEngine(
             this,
             browserDataStore,
@@ -141,7 +147,6 @@ class MainActivity : Activity() {
                 sendToShell("autodom:toast", JSONObject().put("message", msg).apply { if (isWarn) put("type", "warn") })
             }
         )
-        demoServer = LocalDemoServer().also { it.start() }
 
         rootContainer = FrameLayout(this).apply {
             setBackgroundColor(Color.WHITE)
@@ -199,13 +204,61 @@ class MainActivity : Activity() {
         updateLayoutBounds()
 
         shellWebView.loadUrl("file:///android_asset/autodom/renderer/index.html")
-        createTab(demoServer.baseUrl, makeActive = true)
+        val savedSession = sessionStore.load()
+        val savedClosed = savedSession.optJSONArray("closedTabs")
+        if (savedClosed != null) {
+            for (i in 0 until savedClosed.length()) {
+                savedClosed.optJSONObject(i)?.let { closedTabs.add(it) }
+            }
+        }
+        val savedTabs = savedSession.optJSONArray("tabs")
+        if (savedTabs != null && savedTabs.length() > 0) {
+            val targetActive = savedSession.optString("activeTabId", "").ifBlank {
+                savedTabs.optJSONObject(savedTabs.length() - 1)?.optString("id") ?: ""
+            }
+            for (i in 0 until savedTabs.length()) {
+                val st = savedTabs.optJSONObject(i) ?: continue
+                val tid = st.optString("id").ifBlank { UUID.randomUUID().toString() }
+                createTab(
+                    initialUrl = st.optString("url", START_PAGE_URL),
+                    makeActive = (tid == targetActive),
+                    isPrivate = false,
+                    desktopModeOverride = st.optBoolean("desktopMode", false),
+                    tabIdOverride = tid,
+                    titleOverride = st.optString("title", "New Tab"),
+                    scrollX = st.optInt("scrollX", 0),
+                    scrollY = st.optInt("scrollY", 0),
+                    activeJobId = st.optString("activeJobId", "").ifBlank { null },
+                    skipSessionSave = true
+                )
+            }
+            if (tabs.containsKey(targetActive)) {
+                switchTab(targetActive, skipSessionSave = true)
+            }
+        } else {
+            createTab(START_PAGE_URL, makeActive = true)
+        }
+    }
+
+    override fun onPause() {
+        persistSessionState()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        persistSessionState()
+        super.onStop()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        persistSessionState()
+        super.onSaveInstanceState(outState)
     }
 
     override fun onDestroy() {
+        persistSessionState()
         super.onDestroy()
         downloadEngine.shutdown()
-        demoServer.stop()
         for (tab in tabs.values) {
             tab.webView.destroy()
         }
@@ -354,15 +407,53 @@ class MainActivity : Activity() {
     private fun readAsset(path: String): String =
         assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
 
+    private fun isStartPageUrl(raw: String?): Boolean {
+        val u = (raw ?: "").trim()
+        return u.isEmpty() || u == "autodom://home" || u == "autodom://start" || u.startsWith(START_PAGE_URL)
+    }
+
+    private fun persistSessionState() {
+        if (!::sessionStore.isInitialized) return
+        val arr = JSONArray()
+        for (id in tabOrder) {
+            val t = tabs[id] ?: continue
+            if (t.isPrivate) continue
+            val sx = maxOf(t.lastScrollX, t.webView.scrollX)
+            val sy = maxOf(t.lastScrollY, t.webView.scrollY)
+            arr.put(
+                JSONObject()
+                    .put("id", t.id)
+                    .put("url", t.url)
+                    .put("title", t.title)
+                    .put("desktopMode", t.desktopMode)
+                    .put("scrollX", maxOf(0, sx))
+                    .put("scrollY", maxOf(0, sy))
+                    .put("activeJobId", t.activeJobId ?: "")
+            )
+        }
+        val activePublicId = activeTabId?.let { tabs[it] }?.takeIf { !it.isPrivate }?.id
+            ?: (0 until arr.length()).lastOrNull()?.let { arr.optJSONObject(it)?.optString("id") }
+        val closedArr = JSONArray().apply { closedTabs.forEach { put(it) } }
+        sessionStore.save(arr, activePublicId, closedArr)
+    }
+
+    private fun syncStartPageLinks(tab: TabState) {
+        if (!isStartPageUrl(tab.url)) return
+        val pinned = browserDataStore.listPinned()
+        val bookmarks = browserDataStore.listBookmarks("", "")
+        uiHandler.post {
+            tab.webView.evaluateJavascript(
+                "if (typeof window.__autodomRenderStartLinks === 'function') window.__autodomRenderStartLinks($pinned, $bookmarks);",
+                null
+            )
+        }
+    }
+
     private fun normalizeUrl(rawInput: String?): String {
         val input = (rawInput ?: "").trim()
-        val home = demoServer.baseUrl
         return when {
-            input.isEmpty() || input == "autodom://home" -> home
-            input == "autodom://marks" -> "$home/portal/marks"
-            input == "autodom://spa" -> "$home/portal/spa-form"
-            input == "autodom://login" -> "$home/portal/login"
-            Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(input) -> input
+            input.isEmpty() || input == "autodom://home" || input == "autodom://start" -> START_PAGE_URL
+            Regex("^(https?|file)://", RegexOption.IGNORE_CASE).containsMatchIn(input) -> input
             Regex("^(localhost|127\\.0\\.0\\.1)(:\\d+)?(/.*)?$", RegexOption.IGNORE_CASE).matches(input) -> "http://$input"
             Regex("^[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}(/.*)?$").matches(input) -> "https://$input"
             else -> "https://duckduckgo.com/?q=${URLEncoder.encode(input, "UTF-8")}"
@@ -424,10 +515,15 @@ class MainActivity : Activity() {
         initialUrl: String,
         makeActive: Boolean = true,
         isPrivate: Boolean = false,
-        containerId: String = "default",
-        desktopModeOverride: Boolean? = null
+        desktopModeOverride: Boolean? = null,
+        tabIdOverride: String? = null,
+        titleOverride: String? = null,
+        scrollX: Int = 0,
+        scrollY: Int = 0,
+        activeJobId: String? = null,
+        skipSessionSave: Boolean = false
     ): TabState {
-        val id = UUID.randomUUID().toString()
+        val id = tabIdOverride?.takeIf { it.isNotBlank() } ?: UUID.randomUUID().toString()
         val targetUrl = normalizeUrl(initialUrl)
 
         val wv = WebView(this).apply {
@@ -502,14 +598,18 @@ class MainActivity : Activity() {
             }
         }
 
-        val effContainer = if (isPrivate) "private-${id.take(6)}" else containerId.ifBlank { "default" }
         val tab = TabState(
             id = id,
             webView = wv,
             url = targetUrl,
+            title = titleOverride?.takeIf { it.isNotBlank() } ?: if (isStartPageUrl(targetUrl)) "Start Page" else "Loading…",
             desktopMode = desktopModeOverride ?: false,
             isPrivate = isPrivate,
-            containerId = effContainer
+            lastScrollX = maxOf(0, scrollX),
+            lastScrollY = maxOf(0, scrollY),
+            pendingRestoreScrollX = maxOf(0, scrollX),
+            pendingRestoreScrollY = maxOf(0, scrollY),
+            activeJobId = activeJobId
         )
         applyPageWebSettings(tab, resetScale = true)
         tabs[id] = tab
@@ -519,6 +619,7 @@ class MainActivity : Activity() {
             override fun onReceivedTitle(view: WebView?, title: String?) {
                 if (!title.isNullOrBlank()) {
                     tab.title = title
+                    if (!tab.isPrivate) persistSessionState()
                     emitStateUpdate()
                 }
             }
@@ -570,6 +671,9 @@ class MainActivity : Activity() {
                 tab.lastInspection = null
                 tab.blockedCount = 0
                 tab.blockedPopupsCount = 0
+                tab.hasInjectedBottomUi = false
+                tab.lastScrollX = 0
+                tab.lastScrollY = 0
                 clearTabPageFiles(tab.id)
                 tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
                 tab.resumeRunnable = null
@@ -585,15 +689,30 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 tab.isLoading = false
                 if (url != null) tab.url = url
-                tab.title = view?.title?.takeIf { it.isNotBlank() } ?: tab.url
+                tab.title = view?.title?.takeIf { it.isNotBlank() }
+                    ?: if (isStartPageUrl(tab.url)) "Start Page" else tab.url
                 if (tab.executingJob) tab.reloadedDuringRun = true
                 browserDataStore.recordVisit(tab.url, tab.title, tab.isPrivate)
+                syncStartPageLinks(tab)
                 applyPageWebSettings(tab)
                 applyViewportMode(tab)
                 installPageFileHooksForTab(tab)
                 syncShieldsCosmetic(tab)
                 scanTabPageFiles(tab.id) { emitStateUpdate() }
                 syncChromePillForTab(tab)
+
+                val rx = tab.pendingRestoreScrollX
+                val ry = tab.pendingRestoreScrollY
+                if (rx > 0 || ry > 0) {
+                    tab.pendingRestoreScrollX = 0
+                    tab.pendingRestoreScrollY = 0
+                    uiHandler.postDelayed({
+                        view?.scrollTo(rx, ry)
+                        view?.evaluateJavascript("window.scrollTo($rx, $ry);", null)
+                    }, 80L)
+                }
+
+                if (!tab.isPrivate) persistSessionState()
                 emitStateUpdate()
 
                 setupAutofillForTab(tab)
@@ -602,23 +721,33 @@ class MainActivity : Activity() {
                 if (matchingJob != null && matchingJob.optBoolean("active") && matchingJob.optBoolean("persistent")) {
                     val jobId = matchingJob.getString("id")
                     val doneCount = matchingJob.optJSONArray("completedKeys")?.length() ?: 0
+                    val status = matchingJob.optString("status")
                     tab.activeJobId = jobId
-                    jobStore.setStatus(
-                        jobId,
-                        "resuming",
-                        active = true,
-                        currentStep = "Reload detected — resuming ($doneCount done)…",
-                        incrementRunCount = true,
-                        logMessage = "Reload detected on ${tab.url}; resuming…"
-                    )
-                    renderPageHud(tab, jobStore.getHudSnapshot(jobId))
-                    emitStateUpdate()
-                    jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
-
-                    if (tab.executingJob) {
-                        tab.pendingResumeJobId = jobId
+                    if (status == "paused" || status == "submit_guard") {
+                        if (status == "submit_guard") {
+                            jobStore.setStatus(jobId, "paused", active = true, currentStep = "Paused at checkpoint ($doneCount done)")
+                        }
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        emitStateUpdate()
+                        jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
                     } else {
-                        scheduleJobResume(tab, jobId, 320L)
+                        jobStore.setStatus(
+                            jobId,
+                            "resuming",
+                            active = true,
+                            currentStep = "Reload detected — resuming ($doneCount done)…",
+                            incrementRunCount = true,
+                            logMessage = "Reload detected on ${tab.url}; resuming…"
+                        )
+                        renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                        emitStateUpdate()
+                        jobStore.getJob(jobId)?.let { sendToShell("autodom:job-updated", it) }
+
+                        if (tab.executingJob) {
+                            tab.pendingResumeJobId = jobId
+                        } else {
+                            scheduleJobResume(tab, jobId, 320L)
+                        }
                     }
                 }
             }
@@ -634,6 +763,7 @@ class MainActivity : Activity() {
         }
         updateLayoutBounds()
         wv.loadUrl(targetUrl)
+        if (!skipSessionSave && !tab.isPrivate) persistSessionState()
         emitStateUpdate()
         return tab
     }
@@ -647,7 +777,6 @@ class MainActivity : Activity() {
                     .put("url", tab.url)
                     .put("title", tab.title)
                     .put("desktopMode", tab.desktopMode)
-                    .put("containerId", tab.containerId)
             )
             while (closedTabs.size > 15) closedTabs.removeAt(closedTabs.lastIndex)
         }
@@ -659,21 +788,23 @@ class MainActivity : Activity() {
         tabOrder.remove(tabId)
 
         if (tabOrder.isEmpty()) {
-            createTab(demoServer.baseUrl, true)
+            createTab(START_PAGE_URL, true)
         } else if (activeTabId == tabId) {
             activeTabId = tabOrder.last()
             updateLayoutBounds()
             tabs[activeTabId]?.let { syncChromePillForTab(it) }
         }
+        persistSessionState()
         emitStateUpdate()
     }
 
-    private fun switchTab(tabId: String) {
+    private fun switchTab(tabId: String, skipSessionSave: Boolean = false) {
         if (!tabs.containsKey(tabId)) return
         activeTabId = tabId
         chromeAutoHidden = false
         updateLayoutBounds()
         tabs[activeTabId]?.let { syncChromePillForTab(it) }
+        if (!skipSessionSave) persistSessionState()
         emitStateUpdate()
     }
 
@@ -1299,6 +1430,7 @@ class MainActivity : Activity() {
                 renderPageHud(tab, jobStore.getHudSnapshot(stopped[0].getString("id")))
             }
         }
+        persistSessionState()
         emitStateUpdate()
         sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "All automation stopped"))
     }
@@ -1323,7 +1455,6 @@ class MainActivity : Activity() {
                 put("isLoading", t.isLoading)
                 put("desktopMode", t.desktopMode)
                 put("isPrivate", t.isPrivate)
-                put("containerId", t.containerId)
                 put("canGoBack", t.webView.canGoBack())
                 put("canGoForward", t.webView.canGoForward())
                 put("hasActiveJob", activeJob?.optBoolean("active", false) == true)
@@ -1337,7 +1468,8 @@ class MainActivity : Activity() {
         val isBookmarked = activeTab?.let { browserDataStore.findBookmarkByUrl(it.url) != null } ?: false
 
         return JSONObject().apply {
-            put("homeUrl", demoServer.baseUrl)
+            put("e2eMode", false)
+            put("homeUrl", START_PAGE_URL)
             put("drawerOpen", drawerOpen)
             put("drawerWidth", 450)
             put("drawerSnap", drawerSnap)
@@ -1354,7 +1486,6 @@ class MainActivity : Activity() {
                     put("isLoading", activeTab.isLoading)
                     put("desktopMode", activeTab.desktopMode)
                     put("isPrivate", activeTab.isPrivate)
-                    put("containerId", activeTab.containerId)
                     put("xrayVisible", activeTab.xrayVisible)
                     put("lastInspection", activeTab.lastInspection ?: JSONObject.NULL)
                     put("siteCredentialsCount", siteCredsCount)
@@ -1362,6 +1493,7 @@ class MainActivity : Activity() {
                     put("blockedPopupsCount", activeTab.blockedPopupsCount)
                     put("shieldsEnabled", activeShields?.optBoolean("shieldsEnabled", true) ?: true)
                     put("isBookmarked", isBookmarked)
+                    put("hasInjectedBottomUi", activeTab.hasInjectedBottomUi)
                     val activePageFiles = getTabPageFiles(activeTab)
                     put("pageFiles", activePageFiles)
                     put("pageFilesCount", activePageFiles.length())
@@ -1451,20 +1583,18 @@ class MainActivity : Activity() {
                     when (method) {
                         "shell:get-state" -> resolveShellRequest(reqId, null, getShellState().toString())
                         "shell:new-tab" -> {
-                            var url = demoServer.baseUrl
+                            var url = START_PAGE_URL
                             var isPrivate = false
-                            var containerId = "default"
                             if (!payload.isNullOrBlank()) {
                                 val parsed = try { JSONObject(payload) } catch (_: Exception) { null }
                                 if (parsed != null) {
-                                    url = parsed.optString("url").ifBlank { demoServer.baseUrl }
+                                    url = parsed.optString("url").ifBlank { START_PAGE_URL }
                                     isPrivate = parsed.optBoolean("isPrivate", false)
-                                    containerId = parsed.optString("containerId", "default")
                                 } else {
-                                    url = JSONObject("{\"v\":$payload}").optString("v").ifBlank { demoServer.baseUrl }
+                                    url = JSONObject("{\"v\":$payload}").optString("v").ifBlank { START_PAGE_URL }
                                 }
                             }
-                            val tab = createTab(url, makeActive = true, isPrivate = isPrivate, containerId = containerId)
+                            val tab = createTab(url, makeActive = true, isPrivate = isPrivate)
                             resolveShellRequest(reqId, null, JSONObject.quote(tab.id))
                         }
                         "shell:reopen-closed-tab" -> {
@@ -1473,12 +1603,12 @@ class MainActivity : Activity() {
                             } else {
                                 val prev = closedTabs.removeAt(0)
                                 val tab = createTab(
-                                    prev.optString("url", demoServer.baseUrl),
+                                    prev.optString("url", START_PAGE_URL),
                                     makeActive = true,
                                     isPrivate = false,
-                                    containerId = prev.optString("containerId", "default"),
                                     desktopModeOverride = prev.optBoolean("desktopMode", false)
                                 )
+                                persistSessionState()
                                 resolveShellRequest(reqId, null, JSONObject.quote(tab.id))
                             }
                         }
@@ -1539,6 +1669,7 @@ class MainActivity : Activity() {
                                 tab.desktopMode = !tab.desktopMode
                                 applyPageWebSettings(tab, resetScale = true)
                                 tab.webView.reload()
+                                persistSessionState()
                                 emitStateUpdate()
                                 resolveShellRequest(reqId, null, tab.desktopMode.toString())
                             }
@@ -1553,6 +1684,7 @@ class MainActivity : Activity() {
                                     tab.desktopMode = wantDesktop
                                     applyPageWebSettings(tab, resetScale = true)
                                     tab.webView.reload()
+                                    persistSessionState()
                                     emitStateUpdate()
                                 } else {
                                     applyViewportMode(tab)
@@ -1675,6 +1807,7 @@ class MainActivity : Activity() {
                                 persistent = obj.optBoolean("persistent", false)
                             )
                             tab.activeJobId = job.getString("id")
+                            persistSessionState()
                             emitStateUpdate()
                             sendToShell("autodom:job-updated", job)
                             executeTabJob(tab.id, job.getString("id"))
@@ -1687,6 +1820,7 @@ class MainActivity : Activity() {
                                 tab.webView.evaluateJavascript("globalThis.__autodomPauseSignal = true;", null)
                                 val j = jobStore.setStatus(jobId, "paused", active = true, currentStep = "Paused", logMessage = "Paused")
                                 renderPageHud(tab, jobStore.getHudSnapshot(jobId))
+                                persistSessionState()
                                 emitStateUpdate()
                                 j?.let { sendToShell("autodom:job-updated", it) }
                                 resolveShellRequest(reqId, null, j?.toString() ?: "null")
@@ -2185,9 +2319,23 @@ class MainActivity : Activity() {
                             sendToShell("autodom:toast", JSONObject().put("message", "Copied selector"))
                         }
                     }
+                    "scrollPosition" -> {
+                        tab.lastScrollX = maxOf(0, payload.optInt("scrollX", tab.webView.scrollX))
+                        tab.lastScrollY = maxOf(0, payload.optInt("scrollY", tab.webView.scrollY))
+                        if (!tab.isPrivate) persistSessionState()
+                    }
+                    "injectedUiChanged" -> {
+                        tab.hasInjectedBottomUi = payload.optBoolean("hasInteractiveBottomUi", false)
+                        if (tab.hasInjectedBottomUi && chromeAutoHidden) {
+                            chromeAutoHidden = false
+                            syncChromePillForTab(tab)
+                            updateLayoutBounds(animateChrome = true)
+                        }
+                        if (tab.id == activeTabId) emitStateUpdate()
+                    }
                     "scrollChrome" -> {
                         if (!immersiveMode && !drawerOpen && !overlayOpen) {
-                            val nextHidden = payload.optBoolean("hidden", false)
+                            val nextHidden = if (tab.hasInjectedBottomUi) false else payload.optBoolean("hidden", false)
                             if (nextHidden != chromeAutoHidden) {
                                 chromeAutoHidden = nextHidden
                                 syncChromePillForTab(tab)

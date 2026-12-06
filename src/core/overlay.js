@@ -151,10 +151,10 @@
 
         .hud {
           position: fixed;
-          right: 16px;
+          right: calc(16px + var(--autodom-injected-right, 0px));
           bottom: calc(16px + var(--autodom-page-footer-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           width: 312px;
-          max-width: calc(100vw - 24px);
+          max-width: calc(100vw - 24px - var(--autodom-injected-right, 0px));
           background: #ffffff;
           color: #14161a;
           border: 1px solid #dfe2e8;
@@ -342,7 +342,7 @@
         }
         .immersive-pill {
           position: fixed;
-          right: 12px;
+          right: calc(12px + var(--autodom-injected-right, 0px));
           bottom: calc(14px + var(--autodom-page-footer-h, 0px) + var(--autodom-hud-h, 0px) + env(safe-area-inset-bottom, 0px) + var(--autodom-kb-offset, 0px));
           width: 40px;
           height: 40px;
@@ -427,49 +427,119 @@
     return shadow;
   }
 
-  function measurePageFixedOffsets(doc) {
+  function isInteractiveInjectedPanel(el) {
+    if (!el || typeof el.querySelector !== 'function') return false;
+    if (el.id === HOST_ID || (el.dataset && el.dataset.autodomUi === 'true')) return false;
+    if (typeof el.closest === 'function' && el.closest('#' + HOST_ID + ', [data-autodom-ui="true"]')) return false;
+    return Boolean(
+      el.querySelector('button, input, select, textarea, [role="button"], [role="dialog"]') ||
+        /^(button|form|dialog|aside)$/i.test(el.tagName || '')
+    );
+  }
+
+  function detectInjectedUiRegions(doc = document) {
     const win = doc && doc.defaultView;
-    const vw = (win && win.innerWidth) || (doc.documentElement && doc.documentElement.clientWidth) || 0;
-    const vh = (win && win.innerHeight) || (doc.documentElement && doc.documentElement.clientHeight) || 0;
+    const vw = (win && win.innerWidth) || (doc && doc.documentElement && doc.documentElement.clientWidth) || 0;
+    const vh = (win && win.innerHeight) || (doc && doc.documentElement && doc.documentElement.clientHeight) || 0;
     if (!win || !doc.body || vw <= 0 || vh <= 0 || typeof win.getComputedStyle !== 'function') {
-      return { headerH: 0, footerH: 0 };
+      return {
+        headerH: 0,
+        footerH: 0,
+        injectedBottomH: 0,
+        injectedTopH: 0,
+        injectedRightW: 0,
+        hasInteractiveBottomUi: false,
+        hasInteractiveTopUi: false,
+      };
     }
     let headerH = 0;
     let footerH = 0;
-    const nodes = doc.body.querySelectorAll('header, footer, nav, div, section, aside');
-    const maxScan = Math.min(nodes.length, 240);
+    let injectedBottomH = 0;
+    let injectedTopH = 0;
+    let injectedRightW = 0;
+
+    const nodes = doc.body.querySelectorAll('header, footer, nav, div, section, aside, form, dialog, span');
+    const maxScan = Math.min(nodes.length, 320);
     for (let i = 0; i < maxScan; i++) {
       const el = nodes[i];
       if (el.closest('#' + HOST_ID + ', [data-autodom-ui="true"]')) continue;
       const cs = win.getComputedStyle(el);
-      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      if (cs.display === 'none' || cs.visibility === 'hidden' || cs.opacity === '0') continue;
       if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
       const r = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
-      if (!r || r.height <= 0 || r.width < vw * 0.35) continue;
-      if (cs.position === 'fixed' && r.top <= 24 && r.height <= 140) {
-        headerH = Math.max(headerH, Math.ceil(r.bottom));
+      if (!r || r.height <= 0 || r.width <= 0) continue;
+
+      // Full/wide page bars
+      if (r.width >= vw * 0.35) {
+        if (cs.position === 'fixed' && r.top <= 24 && r.height <= 140) {
+          headerH = Math.max(headerH, Math.ceil(r.bottom));
+        }
+        if (r.bottom >= vh - 24 && r.height <= 130 && r.top > vh * 0.5) {
+          footerH = Math.max(footerH, Math.ceil(vh - r.top));
+        }
       }
-      if (r.bottom >= vh - 24 && r.height <= 130 && r.top > vh * 0.5) {
-        footerH = Math.max(footerH, Math.ceil(vh - r.top));
+
+      // Interactive injected JS panels/toolbars/floating widgets (even narrow or multi-row panels up to 300px tall)
+      if (isInteractiveInjectedPanel(el) && r.width >= 60 && r.height >= 28 && r.height <= Math.min(340, vh * 0.55)) {
+        if (r.bottom >= vh - 120 && r.top > vh * 0.4) {
+          const clearance = Math.ceil(vh - r.top);
+          if (r.width >= vw * 0.45) {
+            injectedBottomH = Math.max(injectedBottomH, clearance);
+          } else if (r.right >= vw - 24) {
+            // Bottom-right floating widget: either clear vertically if <= 140px or shift AutoDOM left
+            if (clearance <= 140) {
+              injectedBottomH = Math.max(injectedBottomH, clearance);
+            } else {
+              injectedRightW = Math.max(injectedRightW, Math.min(220, Math.ceil(vw - r.left + 8)));
+            }
+          }
+        }
+        if (r.top <= 48 && r.bottom <= vh * 0.45 && r.height <= 180) {
+          injectedTopH = Math.max(injectedTopH, Math.ceil(r.bottom));
+        }
       }
     }
-    return { headerH, footerH };
+
+    const effectiveFooter = Math.max(footerH, injectedBottomH);
+    const effectiveHeader = Math.max(headerH, injectedTopH);
+    return {
+      headerH: effectiveHeader,
+      footerH: effectiveFooter,
+      injectedBottomH,
+      injectedTopH,
+      injectedRightW,
+      hasInteractiveBottomUi: injectedBottomH > 0 || injectedRightW > 0,
+      hasInteractiveTopUi: injectedTopH > 0,
+    };
+  }
+
+  function measurePageFixedOffsets(doc) {
+    const res = detectInjectedUiRegions(doc);
+    return { headerH: res.headerH, footerH: res.footerH, injectedRightW: res.injectedRightW };
   }
 
   function syncFixedInsets(doc = document) {
     const host = doc && doc.getElementById(HOST_ID);
-    if (!host) return { headerH: 0, footerH: 0, hudH: 0 };
-    const { headerH, footerH } = measurePageFixedOffsets(doc);
+    if (!host) return { headerH: 0, footerH: 0, hudH: 0, injectedRightW: 0, hasInteractiveBottomUi: false };
+    const region = detectInjectedUiRegions(doc);
     let hudH = 0;
     const hudEl = host.shadowRoot && host.shadowRoot.querySelector('#hud-layer .hud');
     if (hudEl && typeof hudEl.getBoundingClientRect === 'function') {
       const hr = hudEl.getBoundingClientRect();
       if (hr && hr.height > 0) hudH = Math.ceil(hr.height) + 10;
     }
-    host.style.setProperty('--autodom-page-header-h', `${headerH}px`);
-    host.style.setProperty('--autodom-page-footer-h', `${footerH}px`);
+    host.style.setProperty('--autodom-page-header-h', `${region.headerH}px`);
+    host.style.setProperty('--autodom-page-footer-h', `${region.footerH}px`);
+    host.style.setProperty('--autodom-injected-right', `${region.injectedRightW}px`);
     host.style.setProperty('--autodom-hud-h', `${hudH}px`);
-    return { headerH, footerH, hudH };
+    return {
+      headerH: region.headerH,
+      footerH: region.footerH,
+      hudH,
+      injectedRightW: region.injectedRightW,
+      hasInteractiveBottomUi: region.hasInteractiveBottomUi,
+      hasInteractiveTopUi: region.hasInteractiveTopUi,
+    };
   }
 
   function clearLayer(layerId, doc = document) {
@@ -1105,6 +1175,7 @@
     let accumDown = 0;
     let accumUp = 0;
     let lastEmittedHidden = null;
+    let scrollSaveTimer = null;
     let resizeLockUntil = 0;
 
     const getScrollPos = (target) => {
@@ -1112,6 +1183,14 @@
         return target.scrollTop;
       }
       return win.scrollY || (doc.documentElement && doc.documentElement.scrollTop) || 0;
+    };
+
+    const emitScrollPos = () => {
+      if (typeof globalThis.__autodomHudCallback === 'function') {
+        const sx = Math.max(0, Math.round(win.scrollX || (doc.documentElement && doc.documentElement.scrollLeft) || 0));
+        const sy = Math.max(0, Math.round(win.scrollY || (doc.documentElement && doc.documentElement.scrollTop) || 0));
+        globalThis.__autodomHudCallback('scrollPosition', { scrollX: sx, scrollY: sy });
+      }
     };
 
     const onResize = () => {
@@ -1124,6 +1203,8 @@
 
     const onScroll = (e) => {
       const y = getScrollPos(e && e.target);
+      if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+      scrollSaveTimer = setTimeout(emitScrollPos, 350);
       if (Date.now() < resizeLockUntil && y > 12) {
         lastY = y;
         return;
@@ -1135,7 +1216,8 @@
       if (dy > 0) {
         accumDown += dy;
         accumUp = 0;
-        if (y > 64 && accumDown > 42 && lastEmittedHidden !== true) {
+        const insetsNow = syncFixedInsets(doc);
+        if (!insetsNow.hasInteractiveBottomUi && y > 64 && accumDown > 42 && lastEmittedHidden !== true) {
           lastEmittedHidden = true;
           accumDown = 0;
           if (typeof globalThis.__autodomHudCallback === 'function') {
@@ -1155,9 +1237,53 @@
       }
     };
 
+    // Observe injected floating/sticky JS UIs so HUD/bars adapt automatically without overlapping them
+    let uiScanTimer = null;
+    let lastHadInteractive = false;
+    let lastUiKey = '';
+    const checkInjectedUi = (isInitial = false) => {
+      const res = syncFixedInsets(doc);
+      const hasInteractive = Boolean(res.hasInteractiveBottomUi || res.hasInteractiveTopUi);
+      const key = `${res.headerH}:${res.footerH}:${res.injectedRightW}:${res.hasInteractiveBottomUi}:${res.hasInteractiveTopUi}`;
+      if (key !== lastUiKey) {
+        lastUiKey = key;
+        const shouldEmit = !isInitial ? (hasInteractive || lastHadInteractive) : hasInteractive;
+        lastHadInteractive = hasInteractive;
+        if (shouldEmit && typeof globalThis.__autodomHudCallback === 'function') {
+          globalThis.__autodomHudCallback('injectedUiChanged', res);
+        }
+      }
+    };
+    const scheduleUiScan = () => {
+      if (uiScanTimer) return;
+      uiScanTimer = setTimeout(() => {
+        uiScanTimer = null;
+        checkInjectedUi(false);
+      }, 120);
+    };
+    checkInjectedUi(true);
+
+    let mo = null;
+    if (typeof win.MutationObserver === 'function' && doc.body) {
+      mo = new win.MutationObserver((muts) => {
+        for (const m of muts) {
+          const tgt = m.target;
+          if (tgt && tgt.nodeType === 1 && (tgt.id === HOST_ID || (typeof tgt.closest === 'function' && tgt.closest('#' + HOST_ID)))) {
+            continue;
+          }
+          scheduleUiScan();
+          break;
+        }
+      });
+      mo.observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class'] });
+    }
+
     win.addEventListener('scroll', onScroll, true);
     win.addEventListener('resize', onResize);
     const cleanup = () => {
+      if (scrollSaveTimer) clearTimeout(scrollSaveTimer);
+      if (uiScanTimer) clearTimeout(uiScanTimer);
+      if (mo) mo.disconnect();
       win.removeEventListener('scroll', onScroll, true);
       win.removeEventListener('resize', onResize);
       doc.__autodomScrollWatchAttached = false;
@@ -1170,6 +1296,7 @@
     HOST_ID,
     ensureHost,
     clearLayer,
+    detectInjectedUiRegions,
     syncFixedInsets,
     renderXRay,
     renderDryRun,

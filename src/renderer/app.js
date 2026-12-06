@@ -81,8 +81,6 @@
     btnHubNewPrivate: document.getElementById('btn-hub-new-private'),
     btnHubReopenTab: document.getElementById('btn-hub-reopen-tab'),
     closedTabsCount: document.getElementById('closed-tabs-count'),
-    selTabContainer: document.getElementById('sel-tab-container'),
-    btnHubContainerTab: document.getElementById('btn-hub-container-tab'),
     hubTabsList: document.getElementById('hub-tabs-list'),
 
     bmTitle: document.getElementById('bm-title'),
@@ -119,7 +117,6 @@
     chkShieldCookies: document.getElementById('chk-shield-cookies'),
     shieldSessionBadge: document.getElementById('shield-session-badge'),
     btnShieldOpenPrivate: document.getElementById('btn-shield-open-private'),
-    btnShieldOpenWork: document.getElementById('btn-shield-open-work'),
     drawer: document.getElementById('automation-drawer'),
     resizeHandle: document.getElementById('drawer-resize-handle'),
     sheetDragHandle: document.getElementById('sheet-drag-handle'),
@@ -169,6 +166,7 @@
     filterChips: Array.from(document.querySelectorAll('.filter-chip')),
     blueprintPreview: document.getElementById('blueprint-json-preview'),
 
+    presetCard: document.getElementById('preset-card'),
     btnPresetMarks: document.getElementById('btn-preset-marks'),
     btnPresetSpa: document.getElementById('btn-preset-spa'),
     dataInput: document.getElementById('data-input'),
@@ -204,6 +202,8 @@
     failedKeysList: document.getElementById('failed-keys-list'),
     jobLogsList: document.getElementById('job-logs-list'),
 
+    recipeFormTitle: document.getElementById('recipe-form-title'),
+    btnCancelRecipeEdit: document.getElementById('btn-cancel-recipe-edit'),
     recipeName: document.getElementById('recipe-name'),
     recipeDesc: document.getElementById('recipe-desc'),
     btnSaveRecipe: document.getElementById('btn-save-recipe'),
@@ -230,6 +230,7 @@
   let currentSheetSnap = 'half';
   let activePanelName = 'inspect';
   let lastViewportIsMobile = null;
+  let editingRecipeId = null;
 
   const SNIPPETS = {
     setValue: `await autodom.setValue('#field-selector', 'value');`,
@@ -397,14 +398,20 @@ for (const row of autodom.data) {
     }
   }
 
+  function isInternalStartPage(url) {
+    const u = String(url || '').trim();
+    if (!u || u === 'autodom://home' || u === 'autodom://start' || u === 'about:blank') return true;
+    return /^file:.*\/renderer\/start\.html(\?|#|$)/i.test(u);
+  }
+
   function updateOriginBadge(url, activeTab = null) {
     if (activeTab && activeTab.isPrivate) {
       els.urlOriginBadge.textContent = 'PRIVATE';
       els.urlOriginBadge.className = 'omnibox-badge';
       return;
     }
-    if (activeTab && activeTab.containerId && activeTab.containerId !== 'default') {
-      els.urlOriginBadge.textContent = String(activeTab.containerId).toUpperCase().slice(0, 8);
+    if (isInternalStartPage(url)) {
+      els.urlOriginBadge.textContent = 'START';
       els.urlOriginBadge.className = 'omnibox-badge';
       return;
     }
@@ -528,6 +535,52 @@ for (const row of autodom.data) {
     }
   }
 
+  function formatCleanHost(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || ''));
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        return u.hostname.replace(/^www\./, '');
+      }
+      return u.protocol.replace(':', '');
+    } catch {
+      return String(rawUrl || '').slice(0, 48);
+    }
+  }
+
+  function formatHistoryTime(ts) {
+    const n = Number(ts) || 0;
+    if (!n) return '';
+    const diffMin = Math.floor((Date.now() - n) / 60000);
+    if (diffMin < 1) return 'Just now';
+    if (diffMin < 60) return `${diffMin}m ago`;
+    const d = new Date(n);
+    const sameDay = d.toDateString() === new Date().toDateString();
+    const hm = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return sameDay ? hm : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} · ${hm}`;
+  }
+
+  function formatPageFileSubtitle(item, sizeStr) {
+    const raw = String((item && item.url) || '').trim();
+    let base = '';
+    if (/^data:/i.test(raw)) {
+      base = 'Client-generated data';
+    } else if (/^blob:/i.test(raw)) {
+      const originHost = formatCleanHost(raw.slice(5));
+      base = originHost ? `In-page blob (${originHost})` : 'In-page blob';
+    } else {
+      try {
+        const u = new URL(raw);
+        const host = u.hostname.replace(/^www\./, '');
+        const cleanPath = (u.pathname && u.pathname !== '/' ? u.pathname : '');
+        const full = `${host}${cleanPath}`;
+        base = full.length > 56 ? `${full.slice(0, 32)}…${full.slice(-21)}` : full;
+      } catch {
+        base = raw.length > 56 ? `${raw.slice(0, 53)}…` : raw;
+      }
+    }
+    return sizeStr ? `${sizeStr} · ${base}` : base;
+  }
+
   async function refreshHistory() {
     if (!api.searchHistory) return;
     const rows = await api.searchHistory(els.histSearch?.value || '');
@@ -538,23 +591,36 @@ for (const row of autodom.data) {
     els.histList.innerHTML = '';
     for (const h of rows) {
       const card = document.createElement('div');
-      card.className = 'item-card';
+      card.className = 'item-card clickable-card';
+      const domain = formatCleanHost(h.url);
+      const when = formatHistoryTime(h.visitedAt);
+      const metaSub = when ? `${domain} · ${when}` : domain;
       card.innerHTML = `
-        <div class="item-top">
-          <span class="item-title">${escapeHtml(h.title || h.url)}</span>
-          <span class="item-meta">${new Date(h.visitedAt).toLocaleTimeString()}</span>
-        </div>
-        <div class="item-sub">${escapeHtml(h.url)}</div>
-        <div class="btn-row" style="margin-top:8px;">
-          <button class="btn btn-xs btn-primary open-hist-btn" type="button">Open</button>
-          <button class="btn btn-xs btn-secondary del-hist-btn" type="button">Remove</button>
+        <div class="hist-row">
+          <div class="hist-main">
+            <span class="hist-title">${escapeHtml(h.title || domain || h.url)}</span>
+            <span class="hist-sub">${escapeHtml(metaSub)}</span>
+          </div>
+          <div class="btn-row-tight">
+            <button class="btn btn-xs btn-primary open-hist-btn" type="button">Open</button>
+            <button class="btn btn-xs btn-secondary del-hist-btn" type="button" aria-label="Remove history entry">×</button>
+          </div>
         </div>
       `;
-      card.querySelector('.open-hist-btn').addEventListener('click', () => {
+      const openEntry = (e) => {
+        if (e) e.stopPropagation();
+        card.classList.add('is-navigating');
+        const btn = card.querySelector('.open-hist-btn');
+        if (btn) btn.textContent = 'Opening…';
+        if (els.loadingBar) els.loadingBar.classList.remove('hidden');
+        showToast(`Opening ${domain || 'page'}…`);
         api.navigate(h.url);
         closeHub();
-      });
-      card.querySelector('.del-hist-btn').addEventListener('click', async () => {
+      };
+      card.addEventListener('click', openEntry);
+      card.querySelector('.open-hist-btn').addEventListener('click', openEntry);
+      card.querySelector('.del-hist-btn').addEventListener('click', async (e) => {
+        e.stopPropagation();
         await api.deleteHistoryEntry(h.id);
         await refreshHistory();
       });
@@ -757,6 +823,7 @@ for (const row of autodom.data) {
       const checked = selectedPageFileUrls.has(itemKey);
       const sizeBytes = Number(f.sizeBytes ?? f.size) || 0;
       const sizeStr = sizeBytes ? fmtBytes(sizeBytes) : '';
+      const subText = formatPageFileSubtitle(f, sizeStr);
       card.innerHTML = `
         <div class="item-top">
           <div class="pf-item-head">
@@ -765,13 +832,10 @@ for (const row of autodom.data) {
           </div>
           <div class="btn-row-tight">
             <span class="type-tag">.${escapeHtml((f.ext || 'file').toUpperCase())}</span>
-            <span class="tab-badge-pill">${escapeHtml(f.source || 'page')}</span>
+            <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
           </div>
         </div>
-        <div class="item-sub">${sizeStr ? `${escapeHtml(sizeStr)} · ` : ''}${escapeHtml(f.url)}</div>
-        <div class="btn-row" style="margin-top:8px;">
-          <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
-        </div>
+        <div class="pf-sub-ellipsis" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
       `;
       card.querySelector('.pf-item-chk').addEventListener('change', (ev) => {
         if (ev.target.checked) selectedPageFileUrls.add(itemKey);
@@ -820,9 +884,6 @@ for (const row of autodom.data) {
     if (activeTab?.isPrivate) {
       els.shieldSessionBadge.textContent = 'Private / Incognito';
       els.shieldSessionBadge.className = 'tab-badge-pill private';
-    } else if (activeTab?.containerId && activeTab.containerId !== 'default') {
-      els.shieldSessionBadge.textContent = `Container: ${activeTab.containerId}`;
-      els.shieldSessionBadge.className = 'tab-badge-pill container';
     } else {
       els.shieldSessionBadge.textContent = 'Standard Session';
       els.shieldSessionBadge.className = 'tab-badge-pill';
@@ -842,10 +903,11 @@ for (const row of autodom.data) {
     for (const t of tabArr) {
       const div = document.createElement('div');
       div.className = `tab-item ${t.id === state.activeTabId ? 'active' : ''}`;
-      const prefix = t.isPrivate ? '🕵 ' : t.containerId && t.containerId !== 'default' ? `[${escapeHtml(t.containerId)}] ` : '';
+      const prefix = t.isPrivate ? '🕵 ' : '';
+      const tabDisplayTitle = isInternalStartPage(t.url) && (!t.title || t.title === t.url) ? 'Start Page' : (t.title || t.url || 'New Tab');
       div.innerHTML = `
         ${t.hasActiveJob ? '<span class="tab-dot" title="Active job"></span>' : ''}
-        <span class="tab-title">${prefix}${escapeHtml(t.title || t.url || 'New Tab')}</span>
+        <span class="tab-title">${prefix}${escapeHtml(tabDisplayTitle)}</span>
         <button class="tab-close" title="Close Tab">×</button>
       `;
       div.addEventListener('click', (e) => {
@@ -863,19 +925,18 @@ for (const row of autodom.data) {
         card.className = `item-card ${t.id === state.activeTabId ? 'selected' : ''}`;
         const pillHtml = t.isPrivate
           ? '<span class="tab-badge-pill private">Private</span>'
-          : t.containerId && t.containerId !== 'default'
-          ? `<span class="tab-badge-pill container">${escapeHtml(t.containerId)}</span>`
           : '<span class="tab-badge-pill">Standard</span>';
+        const subUrl = isInternalStartPage(t.url) ? 'Start Page' : formatCleanHost(t.url) || t.url || '';
         card.innerHTML = `
           <div class="item-top">
-            <span class="item-title">${escapeHtml(t.title || 'New Tab')}</span>
+            <span class="item-title">${escapeHtml(tabDisplayTitle)}</span>
             <div class="btn-row-tight">
               ${t.hasActiveJob ? '<span class="type-tag req">AutoDOM Active</span>' : ''}
               ${pillHtml}
             </div>
           </div>
           <div class="item-meta-row">
-            <span class="item-sub" style="flex:1;min-width:0;">${escapeHtml(t.url || '')}</span>
+            <span class="hist-sub" style="flex:1;min-width:0;">${escapeHtml(subUrl)}</span>
             <button class="btn btn-xs btn-secondary close-tab-hub-btn" type="button">×</button>
           </div>
         `;
@@ -1121,11 +1182,37 @@ for (const row of autodom.data) {
     URL.revokeObjectURL(url);
   }
 
+  function setRecipeEditMode(recipe = null) {
+    editingRecipeId = recipe && recipe.id ? recipe.id : null;
+    if (els.recipeFormTitle) {
+      els.recipeFormTitle.textContent = editingRecipeId ? `Editing: ${recipe.name}` : 'Save Script to Library';
+    }
+    if (els.btnSaveRecipe) {
+      els.btnSaveRecipe.textContent = editingRecipeId ? 'Update Script' : 'Save Script';
+    }
+    if (els.btnCancelRecipeEdit) {
+      els.btnCancelRecipeEdit.classList.toggle('hidden', !editingRecipeId);
+    }
+  }
+
+  function applyRecipeToEditor(r) {
+    els.scriptInput.value = r.script || '';
+    if (els.halfScriptInput) els.halfScriptInput.value = r.script || '';
+    els.dataInput.value = r.rawData || '';
+    els.chkSubmitGuard.checked = r.submitGuard !== false;
+    els.chkPersistent.checked = Boolean(r.persistent);
+    els.selScopeMode.value = r.scopeMode || 'origin';
+    els.selErrorMode.value = r.errorMode || 'continue';
+    if (els.recipeName) els.recipeName.value = r.name || '';
+    if (els.recipeDesc) els.recipeDesc.value = r.description || '';
+    updateDataPreview();
+  }
+
   async function refreshRecipes() {
     const recipes = await api.listRecipes();
     if (!recipes.length) {
       els.recipesList.className = 'list-stack list-tall empty-state';
-      els.recipesList.innerHTML = 'No saved recipes yet. Save your current script and dataset above.';
+      els.recipesList.innerHTML = 'No saved scripts yet. Save your active script above for 1-tap reuse.';
       return;
     }
     els.recipesList.className = 'list-stack list-tall';
@@ -1133,30 +1220,59 @@ for (const row of autodom.data) {
     for (const r of recipes) {
       const card = document.createElement('div');
       card.className = 'item-card';
+      const subDisplay = r.description || (r.urlPattern && r.urlPattern !== '*' ? formatCleanHost(r.urlPattern) : 'All sites');
       card.innerHTML = `
         <div class="item-top">
           <span class="item-title">${escapeHtml(r.name)}</span>
-          <span class="type-tag">${r.persistent ? 'Auto-Resume' : 'Single'}</span>
+          <button class="persist-toggle-pill ${r.persistent ? 'on' : ''}" type="button" title="Toggle reload auto-resume">
+            ${r.persistent ? 'Auto-Resume: ON' : 'Auto-Resume: OFF'}
+          </button>
         </div>
-        <div class="item-sub">${escapeHtml(r.description || r.urlPattern)}</div>
+        <div class="hist-sub">${escapeHtml(subDisplay)}</div>
         <div class="btn-row" style="margin-top:8px;">
-          <button class="btn btn-xs btn-primary load-btn">Load</button>
-          <button class="btn btn-xs btn-secondary export-btn">Export .autodom.json</button>
-          <button class="btn btn-xs btn-secondary del-btn">Delete</button>
+          <button class="btn btn-xs btn-primary run-btn" type="button">▶ Run</button>
+          <button class="btn btn-xs btn-secondary load-btn" type="button">Edit</button>
+          <button class="btn btn-xs btn-secondary export-btn" type="button">Export</button>
+          <button class="btn btn-xs btn-secondary del-btn" type="button" aria-label="Delete script">×</button>
         </div>
       `;
+      card.querySelector('.run-btn').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (!String(r.script || '').trim()) {
+          showToast('Saved script has no code', true);
+          return;
+        }
+        applyRecipeToEditor(r);
+        await api.startJob({
+          script: r.script,
+          rawData: r.rawData || '',
+          submitGuard: r.submitGuard !== false,
+          persistent: Boolean(r.persistent),
+          scopeMode: r.scopeMode || 'origin',
+          errorMode: r.errorMode || 'continue',
+        });
+        switchDrawerPanel('job');
+        if (window.innerWidth < 768) {
+          await setDrawerSnap('peek', true);
+        }
+        showToast(`Running "${r.name}"`);
+      });
+      card.querySelector('.persist-toggle-pill').addEventListener('click', async (e) => {
+        e.stopPropagation();
+        const nextPersistent = !Boolean(r.persistent);
+        await api.saveRecipe({
+          ...r,
+          persistent: nextPersistent,
+        });
+        await refreshRecipes();
+        showToast(`"${r.name}" Auto-Resume ${nextPersistent ? 'enabled' : 'disabled'}`);
+      });
       card.querySelector('.load-btn').addEventListener('click', (e) => {
         e.stopPropagation();
-        els.scriptInput.value = r.script;
-        if (els.halfScriptInput) els.halfScriptInput.value = r.script;
-        els.dataInput.value = r.rawData || '';
-        els.chkSubmitGuard.checked = r.submitGuard !== false;
-        els.chkPersistent.checked = Boolean(r.persistent);
-        els.selScopeMode.value = r.scopeMode || 'origin';
-        els.selErrorMode.value = r.errorMode || 'continue';
-        updateDataPreview();
+        applyRecipeToEditor(r);
+        setRecipeEditMode(r);
         switchDrawerPanel('script');
-        showToast(`Loaded "${r.name}"`);
+        showToast(`Loaded "${r.name}" into editor`);
       });
       card.querySelector('.export-btn').addEventListener('click', async (e) => {
         e.stopPropagation();
@@ -1171,6 +1287,7 @@ for (const row of autodom.data) {
       });
       card.querySelector('.del-btn').addEventListener('click', async (e) => {
         e.stopPropagation();
+        if (editingRecipeId === r.id) setRecipeEditMode(null);
         await api.deleteRecipe(r.id);
         refreshRecipes();
       });
@@ -1280,9 +1397,13 @@ for (const row of autodom.data) {
       els.iconStopLoad.classList.toggle('hidden', !isLoading);
     }
 
+    if (els.presetCard) {
+      els.presetCard.classList.toggle('hidden', !state.e2eMode);
+    }
+
     if (state.activeTab) {
       if (document.activeElement !== els.urlInput) {
-        els.urlInput.value = state.activeTab.url || '';
+        els.urlInput.value = isInternalStartPage(state.activeTab.url) ? '' : (state.activeTab.url || '');
       }
       if (els.chromeHeader) {
         els.chromeHeader.classList.toggle('is-private', Boolean(state.activeTab.isPrivate));
@@ -1906,17 +2027,25 @@ for (const row of autodom.data) {
   els.btnResumeJob.addEventListener('click', () => api.resumeJob());
   els.btnStopJob.addEventListener('click', () => api.stopAll());
 
-  // Recipes
+  // Saved Scripts
+  if (els.btnCancelRecipeEdit) {
+    els.btnCancelRecipeEdit.addEventListener('click', () => {
+      setRecipeEditMode(null);
+      els.recipeName.value = '';
+      els.recipeDesc.value = '';
+    });
+  }
   els.btnSaveRecipe.addEventListener('click', async () => {
     try {
       const meta = extractUserScriptMeta(els.scriptInput.value);
       const saved = await api.saveRecipe({
+        ...(editingRecipeId ? { id: editingRecipeId } : {}),
         name:
           els.recipeName.value.trim() ||
           (meta && meta.name) ||
-          `Workflow (${new Date().toLocaleDateString()})`,
+          `Script (${new Date().toLocaleDateString()})`,
         description: els.recipeDesc.value.trim() || (meta && meta.description) || '',
-        urlPattern: (meta && meta.match) || shellState?.activeTab?.url || '*',
+        urlPattern: (meta && meta.match) || (isInternalStartPage(shellState?.activeTab?.url) ? '*' : shellState?.activeTab?.url) || '*',
         scopeMode: els.selScopeMode.value,
         submitGuard: els.chkSubmitGuard.checked,
         errorMode: els.selErrorMode.value,
@@ -1924,6 +2053,7 @@ for (const row of autodom.data) {
         script: els.scriptInput.value,
         rawData: els.dataInput.value,
       });
+      setRecipeEditMode(null);
       els.recipeName.value = '';
       els.recipeDesc.value = '';
       await refreshRecipes();
@@ -2045,13 +2175,6 @@ for (const row of autodom.data) {
       if (api.reopenClosedTab) api.reopenClosedTab();
     });
   }
-  if (els.btnHubContainerTab) {
-    els.btnHubContainerTab.addEventListener('click', () => {
-      const containerId = els.selTabContainer.value || 'work';
-      closeHub();
-      api.newTab('', { containerId });
-    });
-  }
 
   if (els.btnBmSave) {
     els.btnBmSave.addEventListener('click', async () => {
@@ -2160,13 +2283,6 @@ for (const row of autodom.data) {
       const url = shellState?.activeTab?.url || '';
       closeHub();
       api.newTab(url, { isPrivate: true });
-    });
-  }
-  if (els.btnShieldOpenWork) {
-    els.btnShieldOpenWork.addEventListener('click', () => {
-      const url = shellState?.activeTab?.url || '';
-      closeHub();
-      api.newTab(url, { containerId: 'work' });
     });
   }
 

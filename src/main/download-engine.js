@@ -64,8 +64,8 @@ class DownloadEngine {
     return candidate;
   }
 
-  async resolveHeaders(url, { referer = '', cookie = '', userAgent = '', extraHeaders = {}, isPrivate = false, partition = '', containerId = '' } = {}) {
-    const dyn = await this.getRequestHeaders({ url, referer, isPrivate, partition, containerId });
+  async resolveHeaders(url, { referer = '', cookie = '', userAgent = '', extraHeaders = {}, isPrivate = false, partition = '' } = {}) {
+    const dyn = await this.getRequestHeaders({ url, referer, isPrivate, partition });
     const merged = {
       ...(dyn || {}),
       ...(extraHeaders || {}),
@@ -237,7 +237,6 @@ class DownloadEngine {
     dataUrl = '',
     isPrivate = false,
     partition = '',
-    containerId = 'default',
   } = {}) {
     const rawUrl = String(url || '').trim();
     const isClient = isClientGeneratedUrl(rawUrl) || Boolean(dataUrl);
@@ -270,7 +269,6 @@ class DownloadEngine {
       speedBps: 0,
       error: '',
       isPrivate: Boolean(isPrivate),
-      containerId: String(containerId || 'default'),
     });
 
     this.onToast({ message: `Starting ${record.filename}` });
@@ -286,7 +284,6 @@ class DownloadEngine {
       dataUrl: dataUrl || (rawUrl.startsWith('data:') ? rawUrl : ''),
       isPrivate,
       partition,
-      containerId,
     };
 
     this._enqueueTask({
@@ -334,7 +331,6 @@ class DownloadEngine {
           extraHeaders: overrides.extraHeaders || {},
           isPrivate: Boolean(rec.isPrivate),
           partition: overrides.partition || '',
-          containerId: rec.containerId || 'default',
           isResume: true,
         }),
     });

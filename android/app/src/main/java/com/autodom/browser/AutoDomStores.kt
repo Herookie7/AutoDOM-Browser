@@ -611,7 +611,10 @@ class AndroidBrowserDataStore(context: Context) {
             }
             root.optJSONArray("history")?.let { arr ->
                 for (i in 0 until minOf(arr.length(), 500)) {
-                    arr.optJSONObject(i)?.let { history.add(it) }
+                    val o = arr.optJSONObject(i) ?: continue
+                    if (!isHistoryExcludedUrl(o.optString("url"))) {
+                        history.add(o)
+                    }
                 }
             }
             root.optJSONArray("pinned")?.let { arr ->
@@ -734,7 +737,7 @@ class AndroidBrowserDataStore(context: Context) {
     fun recordVisit(url: String, title: String, isPrivate: Boolean) {
         if (isPrivate) return
         val u = url.trim()
-        if (u.isEmpty() || u.startsWith("about:") || u.startsWith("data:") || u.startsWith("javascript:")) return
+        if (isHistoryExcludedUrl(u)) return
         val cleanTitle = title.trim().ifEmpty { u }
         val now = System.currentTimeMillis()
         if (history.isNotEmpty() && history[0].optString("url") == u && (now - history[0].optLong("visitedAt", 0L)) < 120_000L) {
@@ -922,6 +925,14 @@ class AndroidBrowserDataStore(context: Context) {
         private val DOWNLOADABLE_EXTS = setOf("pdf", "xlsx", "xls", "csv", "docx", "doc", "zip", "png", "jpg", "jpeg", "mp4")
         private val TRACKER_PATH = Regex("/(gtag/js|analytics\\.js|fbevents\\.js|pagead/|adserver|ads/|telemetry|tracking|beacon)", RegexOption.IGNORE_CASE)
         private val TRACKER_SUB = Regex("^(ads?|adservice|analytics|metrics|pixel|tracker|telemetry)\\.", RegexOption.IGNORE_CASE)
+        private val EXCLUDED_HISTORY_SCHEME = Regex("^(about|chrome|chrome-extension|devtools|autodom|javascript|data|blob|view-source|file):", RegexOption.IGNORE_CASE)
+        private val LOOPBACK_URL = Regex("^https?://(localhost|127\\.0\\.0\\.1|0\\.0\\.0\\.0|\\[::1])(:\\d+)?(/|$)", RegexOption.IGNORE_CASE)
+
+        fun isHistoryExcludedUrl(raw: String?): Boolean {
+            val u = (raw ?: "").trim()
+            if (u.isEmpty()) return true
+            return EXCLUDED_HISTORY_SCHEME.containsMatchIn(u) || LOOPBACK_URL.containsMatchIn(u)
+        }
 
         private fun hostMatchesSet(hostname: String, set: Set<String>): Boolean {
             if (hostname.isEmpty()) return false
@@ -1011,5 +1022,61 @@ class AndroidBrowserDataStore(context: Context) {
                 false
             }
         }
+    }
+}
+
+class AndroidSessionStore(context: Context) {
+    private val prefs = context.getSharedPreferences("autodom_session_store", Context.MODE_PRIVATE)
+
+    @Synchronized
+    fun load(): JSONObject {
+        val raw = prefs.getString("session_json", null)
+            ?: return JSONObject().put("tabs", JSONArray()).put("closedTabs", JSONArray())
+        return try {
+            val root = JSONObject(raw)
+            val inTabs = root.optJSONArray("tabs") ?: JSONArray()
+            val outTabs = JSONArray()
+            for (i in 0 until minOf(inTabs.length(), 32)) {
+                val t = inTabs.optJSONObject(i) ?: continue
+                if (t.optBoolean("isPrivate", false)) continue
+                val url = t.optString("url", "").trim()
+                if (url.isEmpty() || url.equals("about:blank", ignoreCase = true)) continue
+                outTabs.put(
+                    JSONObject()
+                        .put("id", t.optString("id").ifBlank { UUID.randomUUID().toString() })
+                        .put("url", url)
+                        .put("title", t.optString("title", "New Tab").take(180))
+                        .put("desktopMode", t.optBoolean("desktopMode", false))
+                        .put("scrollX", maxOf(0, t.optInt("scrollX", 0)))
+                        .put("scrollY", maxOf(0, t.optInt("scrollY", 0)))
+                        .put("activeJobId", t.optString("activeJobId", ""))
+                )
+            }
+            val inClosed = root.optJSONArray("closedTabs") ?: JSONArray()
+            val outClosed = JSONArray()
+            for (i in 0 until minOf(inClosed.length(), 15)) {
+                val c = inClosed.optJSONObject(i) ?: continue
+                if (c.optBoolean("isPrivate", false) || c.optString("url").isBlank()) continue
+                outClosed.put(c)
+            }
+            JSONObject()
+                .put("tabs", outTabs)
+                .put("activeTabId", root.optString("activeTabId", ""))
+                .put("closedTabs", outClosed)
+                .put("updatedAt", root.optLong("updatedAt", 0L))
+        } catch (_: Exception) {
+            JSONObject().put("tabs", JSONArray()).put("closedTabs", JSONArray())
+        }
+    }
+
+    @Synchronized
+    fun save(tabsArr: JSONArray, activeTabId: String?, closedTabsArr: JSONArray) {
+        val root = JSONObject()
+            .put("version", 1)
+            .put("tabs", tabsArr)
+            .put("activeTabId", activeTabId ?: "")
+            .put("closedTabs", closedTabsArr)
+            .put("updatedAt", System.currentTimeMillis())
+        prefs.edit().putString("session_json", root.toString()).commit()
     }
 }

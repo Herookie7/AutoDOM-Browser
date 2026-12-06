@@ -91,6 +91,13 @@
       max-width: 100% !important;
       min-width: 0 !important;
     }
+    [${FIT_ATTR}="floating-panel"] {
+      max-width: calc(100vw - 16px) !important;
+      max-height: calc(100dvh - 24px) !important;
+      overflow-x: auto !important;
+      overflow-y: auto !important;
+      -webkit-overflow-scrolling: touch !important;
+    }
   `;
 
   function saveOriginalViewportMeta(doc) {
@@ -184,9 +191,15 @@
         }
       }
 
-      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 0 };
+      const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { width: 0, height: 0, right: 0, left: 0 };
       const minW = parseFloat(cs.minWidth) || 0;
       const declaredW = parseFloat(el.style && el.style.width) || 0;
+      const vh = (win && win.innerHeight) || (doc.documentElement && doc.documentElement.clientHeight) || 0;
+      if ((cs.position === 'fixed' || cs.position === 'sticky') && (rect.width > vw - 8 || rect.right > vw || rect.left < 0 || (vh > 0 && rect.height > vh - 24))) {
+        el.setAttribute(FIT_ATTR, 'floating-panel');
+        tagged++;
+        continue;
+      }
       const tooWide = rect.width > vw + 1 || el.scrollWidth > vw + 1 || minW > vw || declaredW > vw;
       if (!tooWide) continue;
 
@@ -227,10 +240,36 @@
       ro = new win.ResizeObserver(schedule);
       ro.observe(doc.documentElement);
     }
+    let mo = null;
+    let mutTimer = null;
+    if (typeof win.MutationObserver === 'function' && doc.body) {
+      mo = new win.MutationObserver((muts) => {
+        let shouldRefit = false;
+        for (const m of muts) {
+          if (!m.addedNodes || !m.addedNodes.length) continue;
+          for (const n of m.addedNodes) {
+            if (!n || n.nodeType !== 1) continue;
+            if (n.id === '__autodom-host' || (n.dataset && n.dataset.autodomUi === 'true')) continue;
+            shouldRefit = true;
+            break;
+          }
+          if (shouldRefit) break;
+        }
+        if (shouldRefit && !mutTimer) {
+          mutTimer = setTimeout(() => {
+            mutTimer = null;
+            if (doc.getElementById(STYLE_ID)) applyFitMobile(doc);
+          }, 140);
+        }
+      });
+      mo.observe(doc.body, { childList: true });
+    }
     doc.__autodomFitResizeCleanup = () => {
       win.removeEventListener('resize', schedule);
       if (ro) ro.disconnect();
+      if (mo) mo.disconnect();
       if (timer) clearTimeout(timer);
+      if (mutTimer) clearTimeout(mutTimer);
       doc.__autodomFitResizeCleanup = null;
     };
   }

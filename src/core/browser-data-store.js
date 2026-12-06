@@ -33,6 +33,18 @@
     }
   }
 
+  function isHistoryExcludedUrl(raw) {
+    const u = String(raw || '').trim();
+    if (!u) return true;
+    if (/^(about|chrome|chrome-extension|devtools|autodom|javascript|data|blob|view-source|file):/i.test(u)) {
+      return true;
+    }
+    if (/^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\])(:\d+)?(\/|$)/i.test(u)) {
+      return true;
+    }
+    return false;
+  }
+
   class BrowserDataStore {
     constructor(filePathOrAdapter) {
       this.adapter = storage.resolveAdapter(filePathOrAdapter, 'autodom_browser_data_v1');
@@ -59,7 +71,7 @@
         }
       }
       if (Array.isArray(parsed.history)) {
-        this.history = parsed.history.filter((h) => h && h.url).slice(0, 500);
+        this.history = parsed.history.filter((h) => h && h.url && !isHistoryExcludedUrl(h.url)).slice(0, 500);
       }
       if (Array.isArray(parsed.pinned)) {
         for (const p of parsed.pinned) {
@@ -166,7 +178,7 @@
     recordVisit({ url, title = '', isPrivate = false }) {
       if (isPrivate) return null;
       const normUrl = normalizeUrl(url);
-      if (!normUrl || /^(about:|chrome:|javascript:|data:)/i.test(normUrl)) return null;
+      if (isHistoryExcludedUrl(normUrl)) return null;
       const cleanTitle = String(title || '').trim() || normUrl;
       const now = Date.now();
 
@@ -278,7 +290,6 @@
       speedBps = 0,
       error = '',
       isPrivate = false,
-      containerId = 'default',
     }) {
       const record = {
         id: id || storage.generateId(),
@@ -297,7 +308,6 @@
         speedBps: Number(speedBps) || 0,
         error: String(error || ''),
         isPrivate: Boolean(isPrivate),
-        containerId: String(containerId || 'default'),
         startedAt: Date.now(),
         updatedAt: Date.now(),
       };
@@ -401,5 +411,6 @@
     BrowserDataStore,
     normalizeUrl,
     normalizeOrigin,
+    isHistoryExcludedUrl,
   };
 });

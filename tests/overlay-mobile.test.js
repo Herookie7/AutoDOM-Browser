@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const { JSDOM } = require('jsdom');
 const {
   HOST_ID,
+  detectInjectedUiRegions,
+  syncFixedInsets,
   renderXRay,
   renderHud,
   renderChromeControlPill,
@@ -209,4 +211,42 @@ test('floating pills clear fixed headers/footers and suppress resize-induced scr
   } finally {
     delete globalThis.__autodomHudCallback;
   }
+});
+
+test('detectInjectedUiRegions adapts HUD and pill offsets cleanly around injected fixed JS UI panels', () => {
+  const dom = new JSDOM(`
+    <html>
+      <body>
+        <div id="userscript-toolbar" style="position:fixed;bottom:8px;left:12px;right:12px;height:68px;">
+          <input type="file" id="us-file" />
+          <button type="button" id="us-run">Apply Marks</button>
+        </div>
+        <div id="corner-fab" style="position:fixed;bottom:92px;right:10px;width:110px;height:150px;">
+          <button type="button">Quick Tools</button>
+        </div>
+      </body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  Object.defineProperty(dom.window, 'innerWidth', { value: 360, configurable: true });
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+
+  doc.getElementById('userscript-toolbar').getBoundingClientRect = () => ({
+    left: 12, right: 348, top: 724, bottom: 792, width: 336, height: 68,
+  });
+  doc.getElementById('corner-fab').getBoundingClientRect = () => ({
+    left: 240, right: 350, top: 558, bottom: 708, width: 110, height: 150,
+  });
+
+  const region = detectInjectedUiRegions(doc);
+  assert.equal(region.hasInteractiveBottomUi, true);
+  assert.ok(region.injectedBottomH >= 76);
+  assert.ok(region.injectedRightW >= 120);
+
+  renderChromeControlPill({ immersive: true }, doc);
+  const insets = syncFixedInsets(doc);
+  assert.equal(insets.hasInteractiveBottomUi, true);
+  const host = doc.getElementById(HOST_ID);
+  assert.equal(host.style.getPropertyValue('--autodom-page-footer-h'), `${region.footerH}px`);
+  assert.equal(host.style.getPropertyValue('--autodom-injected-right'), `${region.injectedRightW}px`);
 });
