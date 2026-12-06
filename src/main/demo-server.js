@@ -183,6 +183,28 @@ function startDemoServer(options = {}) {
       return;
     }
 
+    if (pathname === '/files/dynamic-export') {
+      const cookieHeader = String(req.headers.cookie || '');
+      if (!cookieHeader.includes('autodom_sess=portal_token_42')) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end('403 Forbidden: Missing portal session cookie');
+        return;
+      }
+      if (req.method === 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'text/plain' });
+        res.end('HEAD Not Allowed on Dynamic ERP Export');
+        return;
+      }
+      const pdfBytes = Buffer.from('%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\n% AUTODOM DYNAMIC ERP STREAM OK\n');
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(pdfBytes.length),
+        'Content-Disposition': 'attachment; filename="dynamic-marksheet.pdf"',
+      });
+      res.end(pdfBytes);
+      return;
+    }
+
     if (pathname.startsWith('/files/')) {
       const cookieHeader = String(req.headers.cookie || '');
       if (!cookieHeader.includes('autodom_sess=portal_token_42')) {
@@ -197,6 +219,7 @@ function startDemoServer(options = {}) {
         'export.csv': 'text/csv; charset=utf-8',
         'handbook.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
         'bundle.zip': 'application/zip',
+        'large-archive.zip': 'application/zip',
         'campus.png': 'image/png',
         'idcard.jpg': 'image/jpeg',
         'lecture.mp4': 'video/mp4',
@@ -207,8 +230,8 @@ function startDemoServer(options = {}) {
         res.end('Not found');
         return;
       }
-      // Deterministic ~160 KB payload so multi-part 8x Range chunking exercises parallel parts cleanly
-      const size = 160 * 1024;
+      // >2MB archive triggers smart 4-6 part range chunking; smaller files stream directly in 1 GET
+      const size = name === 'large-archive.zip' ? 2400 * 1024 : 160 * 1024;
       const buf = Buffer.alloc(size);
       const seed = Buffer.from(`AUTODOM-PORTAL-FILE:${name}:OK\n`);
       for (let off = 0; off < size; off += seed.length) {
@@ -316,17 +339,29 @@ function renderStartPage(homeData = {}) {
   <title>AutoDOM — New Tab</title>
   <style>
     * { box-sizing: border-box; }
+    html {
+      height: 100%;
+    }
     body {
       margin: 0;
       font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
       background: #f5f6f8;
       color: #14161a;
-      min-height: 100svh;
+      min-height: 100vh;
       min-height: 100dvh;
-      padding: calc(28px + env(safe-area-inset-top, 0px)) 18px calc(32px + env(safe-area-inset-bottom, 0px));
+      display: flex;
+      flex-direction: column;
+      padding: calc(24px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px));
       -webkit-font-smoothing: antialiased;
     }
-    .container { max-width: 760px; margin: 0 auto; }
+    .container {
+      width: 100%;
+      max-width: 780px;
+      margin: 0 auto;
+      flex: 1 1 auto;
+      display: flex;
+      flex-direction: column;
+    }
     .brand-row {
       display: flex;
       align-items: center;
@@ -439,6 +474,7 @@ function renderStartPage(homeData = {}) {
       gap: 14px;
       font-size: 12px;
       color: #525866;
+      margin-top: auto;
       padding-top: 16px;
       border-top: 1px solid #dfe2e8;
     }
@@ -867,6 +903,9 @@ function renderFilesPortal() {
       <div class="file-row"><span>Attendance CSV</span><a class="dl-link" href="/files/export.csv" download="export.csv">export.csv</a></div>
       <div class="file-row"><span>Syllabus DOCX</span><a class="dl-link" href="/files/handbook.docx" download="handbook.docx">handbook.docx</a></div>
       <div class="file-row"><span>Lab Archive ZIP</span><a class="dl-link" href="/files/bundle.zip" download="bundle.zip">bundle.zip</a></div>
+      <div class="file-row"><span>Full Term Backup ZIP (&gt;2MB Range)</span><a class="dl-link" href="/files/large-archive.zip" download="large-archive.zip">large-archive.zip</a></div>
+      <div class="file-row"><span>Dynamic ERP Export</span><button id="btn-dynamic-erp-export" type="button" data-download="/files/dynamic-export?id=99">Download Dynamic Marksheet PDF</button></div>
+      <div class="file-row"><span>Client Blob CSV Export</span><button id="btn-blob-csv-export" type="button">Export Blob CSV</button></div>
     </div>
     <div class="media-row">
       <a class="dl-link" href="/files/campus.png" download="campus.png">campus.png</a>
@@ -877,6 +916,19 @@ function renderFilesPortal() {
       <a class="btn" href="https://ads.doubleclick.net/click">Sponsored Ad Button</a>
     </ins>
   </div>
+  <script>
+    document.getElementById('btn-dynamic-erp-export').addEventListener('click', function () {
+      window.location.href = '/files/dynamic-export?id=99';
+    });
+    document.getElementById('btn-blob-csv-export').addEventListener('click', function () {
+      var blob = new Blob(['roll,marks\\nCS101,39\\nCS102,40\\n'], { type: 'text/csv' });
+      var blobUrl = URL.createObjectURL(blob);
+      var a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = 'client-export.csv';
+      a.click();
+    });
+  </script>
 </body>
 </html>`;
 }

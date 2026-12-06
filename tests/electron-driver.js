@@ -718,69 +718,104 @@ async function runElectronSelfTest(ctx) {
   `);
   assert.equal(desktopActiveClass, true);
 
-  // 11. Cookie-Aware Multi-Part Downloads, Page Files Drawer & Ad-Clean Snapshot
-  console.log('[E2E] 11. Testing Cookie-Aware Multi-Part Downloads, Page Files Drawer & Ad-Clean Snapshot...');
+  // 11. Cookie-Aware Smart Multi-Part + Instant Streaming Downloads, Page Files Badge Parity & Blob Interception
+  console.log('[E2E] 11. Testing Cookie-Aware Smart Chunking/Streaming Downloads, Page Files Parity & Blob Hook...');
   const filesTab = createTab(`${demoServer.baseUrl}/portal/files`, true);
   await waitFor(() => !filesTab.isLoading && filesTab.url.includes('/portal/files'), 10000, 80, 'files portal load');
+
+  // Trigger client Blob CSV creation + synthetic a.click() interception
+  const blobClickDiag = await filesTab.view.webContents.executeJavaScript(`
+    (() => {
+      try {
+        const before = Boolean(window.__autodomPageFileHooksInstalled);
+        document.getElementById('btn-blob-csv-export').click();
+        return {
+          beforeHooks: before,
+          afterHooks: Boolean(window.__autodomPageFileHooksInstalled),
+          cap: (window.__autodomCapturedFiles || []).length,
+        };
+      } catch (e) {
+        return { err: e && e.message ? e.message : String(e) };
+      }
+    })()
+  `);
+  assert.ok(blobClickDiag && !blobClickDiag.err && blobClickDiag.cap > 0, 'Blob click did not capture! diag=' + JSON.stringify(blobClickDiag));
 
   // Verify ad container stripped cleanly from DOM inspection
   const filesInspection = await inspectTab(filesTab.id, { showXRay: false });
   const inspText = JSON.stringify(filesInspection.compactBlueprint);
   assert.ok(!inspText.includes('doubleclick.net'), 'Ad link must be stripped from clean DOM blueprint');
 
-  // Verify Browser Menu Page Files badge & Page Files drawer list all 8 target formats
+  // Verify Browser Menu Page Files badge strictly equals rendered Page Files list (links + dynamic button + blob)
   const pfBadgeCount = await waitFor(
     () =>
       mainWindow.webContents.executeJavaScript(`
         (() => {
           const t = document.getElementById('menu-page-files-badge')?.textContent || '0';
           const n = parseInt(t, 10) || 0;
-          return n >= 8 ? n : null;
+          return n >= 10 ? n : null;
         })()
       `),
     6000,
     80,
-    'Page Files menu badge >= 8'
+    'Page Files menu badge >= 10'
   );
-  assert.ok(pfBadgeCount >= 8);
+  assert.ok(pfBadgeCount >= 10);
 
   await mainWindow.webContents.executeJavaScript(`
     document.getElementById('btn-browser-menu').click();
     document.getElementById('btn-menu-page-files').click();
   `);
-  const pfCount = await waitFor(
+  const pfUi = await waitFor(
     () =>
       mainWindow.webContents.executeJavaScript(`
         (() => {
-          const cards = document.querySelectorAll('#pf-list .item-card');
-          return cards.length >= 8 ? cards.length : null;
+          const cards = Array.from(document.querySelectorAll('#pf-list .item-card'));
+          const badge = parseInt(document.getElementById('hub-page-files-badge')?.textContent || '0', 10) || 0;
+          const menuBadge = parseInt(document.getElementById('menu-page-files-badge')?.textContent || '0', 10) || 0;
+          if (cards.length < 10 || cards.length !== badge || badge !== menuBadge) return null;
+          return {
+            count: cards.length,
+            badge,
+            hasAllBtn: Boolean(document.getElementById('btn-pf-download-all')),
+            hasBlob: cards.some((c) => c.textContent.includes('client-export.csv')),
+            hasDynamicBtn: cards.some((c) => c.textContent.includes('dynamic-export')),
+            titles: cards.map((c) => c.textContent.replace(/\\s+/g, ' ').trim()),
+          };
         })()
       `),
     5000,
     60,
-    'Page Files list rendered >= 8 files'
+    'Page Files list strictly matches badge count'
   );
-  assert.ok(pfCount >= 8);
+  assert.equal(pfUi.count, pfUi.badge);
+  assert.equal(pfUi.hasAllBtn, true);
+  assert.equal(pfUi.hasBlob, true);
+  assert.equal(pfUi.hasDynamicBtn, true);
 
-  // Trigger single cookie-aware multi-part download (report.pdf = 160KB with Accept-Ranges: bytes -> 8x parts)
+  // Trigger >2MB large-archive.zip via Page Files UI -> 4-6 parallel range chunks
   await mainWindow.webContents.executeJavaScript(`
-    document.querySelector('#pf-list .pf-one-dl-btn').click();
+    (() => {
+      const cards = Array.from(document.querySelectorAll('#pf-list .item-card'));
+      const zipCard = cards.find((c) => c.textContent.includes('large-archive.zip'));
+      if (zipCard) zipCard.querySelector('.pf-one-dl-btn').click();
+    })();
   `);
-  const completedDl = await waitFor(
+  const largeDl = await waitFor(
     () => {
       const list = browserDataStore.listDownloads();
-      return list.find((d) => d.state === 'completed' && d.filename.includes('.pdf'));
+      return list.find((d) => d.state === 'completed' && d.filename.includes('large-archive'));
     },
     10000,
     80,
-    'authenticated PDF multi-part download completed'
+    'authenticated >2MB ZIP multi-part download completed'
   );
-  assert.equal(completedDl.acceptRanges, true);
-  assert.equal(completedDl.partsCount, 8);
-  assert.equal(completedDl.totalBytes, 160 * 1024);
-  assert.equal(fs.existsSync(completedDl.savePath), true);
+  assert.equal(largeDl.acceptRanges, true);
+  assert.ok(largeDl.partsCount >= 4 && largeDl.partsCount <= 6, `Expected 4-6 parts for >2MB ZIP, got ${largeDl.partsCount}`);
+  assert.equal(largeDl.totalBytes, 2400 * 1024);
+  assert.equal(fs.existsSync(largeDl.savePath), true);
 
-  // Verify Downloads sheet shows progress bar, 8x parts badge, Open & Share controls
+  // Verify Downloads sheet shows progress bar, 4x parts pill, Open & Share controls
   const dlCardUi = await waitFor(
     () =>
       mainWindow.webContents.executeJavaScript(`
@@ -791,7 +826,7 @@ async function runElectronSelfTest(ctx) {
           const openBtn = card.querySelector('.open-dl-btn');
           const shareBtn = card.querySelector('.share-dl-btn');
           const parts = card.querySelector('.dl-parts-pill')?.textContent || '';
-          if (!bar || !openBtn || !shareBtn || !parts.includes('8x')) return null;
+          if (!bar || !openBtn || !shareBtn || !/[456]x/.test(parts)) return null;
           return { width: bar.style.width, parts };
         })()
       `),
@@ -800,6 +835,47 @@ async function runElectronSelfTest(ctx) {
     'Downloads sheet card UI'
   );
   assert.equal(dlCardUi.width, '100%');
+
+  // Verify dynamic ERP endpoint (HEAD 405, no Accept-Ranges) streams immediately in 1 single connection with Cookie auth
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-dl-page-files').click();`);
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const cards = Array.from(document.querySelectorAll('#pf-list .item-card'));
+      const dynCard = cards.find((c) => c.textContent.includes('dynamic-export'));
+      if (dynCard) dynCard.querySelector('.pf-one-dl-btn').click();
+    })();
+  `);
+  const dynDl = await waitFor(
+    () => browserDataStore.listDownloads().find((d) => d.state === 'completed' && d.filename.includes('dynamic-marksheet')),
+    10000,
+    80,
+    'dynamic ERP PDF instant single-stream completed'
+  );
+  assert.equal(dynDl.partsCount, 1);
+  assert.equal(fs.existsSync(dynDl.savePath), true);
+
+  // Also test Download All button (queues all page files non-blocking and switches to Downloads)
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-dl-page-files').click();`);
+  await waitFor(
+    () => mainWindow.webContents.executeJavaScript(`!document.getElementById('btn-pf-download-all').disabled`),
+    3000,
+    50,
+    'Download All button enabled'
+  );
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-pf-download-all').click();`);
+  await waitFor(
+    () => {
+      const list = browserDataStore.listDownloads();
+      return (
+        list.some((d) => d.state === 'completed' && d.filename.includes('handbook.docx')) &&
+        list.some((d) => d.state === 'completed' && d.filename.includes('bundle.zip')) &&
+        list.filter((d) => d.state === 'completed' && d.filename.includes('client-export')).length >= 2
+      );
+    },
+    12000,
+    80,
+    'Download All saved queued portal docs and blob CSV'
+  );
   await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
 
   // Also test WebView <a download> click interception via sess.on('will-download')
@@ -809,14 +885,13 @@ async function runElectronSelfTest(ctx) {
   const webviewInterceptedDl = await waitFor(
     () => {
       const list = browserDataStore.listDownloads();
-      return list.find((d) => d.state === 'completed' && d.filename.includes('.xlsx'));
+      return list.find((d) => d.state === 'completed' && d.filename.includes('grades'));
     },
     10000,
     80,
     'WebView will-download intercepted grades.xlsx completed'
   );
-  assert.equal(webviewInterceptedDl.acceptRanges, true);
-  assert.equal(webviewInterceptedDl.partsCount, 8);
+  assert.equal(webviewInterceptedDl.partsCount, 1);
   assert.equal(fs.existsSync(webviewInterceptedDl.savePath), true);
 
   // 12. Verify Wide Table, Sticky Footer & Floating Pill Non-Overlap at 360x800 and 412x915
@@ -934,6 +1009,132 @@ async function runElectronSelfTest(ctx) {
   const inspWide = await inspectTab(wideTab.id, { showXRay: false });
   assert.ok(inspWide.frames[0].fields.some((f) => String(f.name || '').startsWith('wide_')));
   assert.ok(inspWide.compactBlueprint.tables.some((t) => t.selector && t.selector.includes('wide-portal-table')));
+
+  // 13. Verify Full-Height Rendering (Zero Half-Screen Clamp) on History, Bookmarks, Downloads, Page Files, Shields, Saved Logins & Start Page
+  console.log('[E2E] 13. Verifying Full-Height Rendering on History, Bookmarks, Downloads, Page Files, Shields, Saved Logins & Start Page...');
+  for (let i = 1; i <= 16; i++) {
+    browserDataStore.recordVisit({ url: `https://portal.example.edu/page-${i}`, title: `Portal Page ${i}`, isPrivate: false });
+    browserDataStore.addBookmark({ url: `https://portal.example.edu/bm-${i}`, title: `Bookmark ${i}`, folder: 'Portals' });
+  }
+  await resizeAndSync(360, 800);
+
+  for (const [hubTab, listId] of [
+    ['history', 'hist-list'],
+    ['bookmarks', 'bm-list'],
+    ['downloads', 'dl-list'],
+    ['page-files', 'pf-list'],
+    ['shields', ''],
+  ]) {
+    await mainWindow.webContents.executeJavaScript(`
+      document.getElementById('btn-browser-menu').click();
+      document.querySelector('.htab[data-hub="${hubTab}"]').click();
+    `);
+    const hubMetrics = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const hub = document.getElementById('browser-hub');
+            const body = hub.querySelector('.hub-body');
+            if (hub.classList.contains('hidden')) return null;
+            const hr = hub.getBoundingClientRect();
+            const br = body.getBoundingClientRect();
+            const listEl = ${listId ? `document.getElementById('${listId}')` : 'null'};
+            const cs = listEl ? getComputedStyle(listEl) : null;
+            return {
+              hubH: Math.round(hr.height),
+              bodyBottom: Math.round(br.bottom),
+              listMaxH: cs ? cs.maxHeight : 'none',
+              listH: listEl ? Math.round(listEl.getBoundingClientRect().height) : 0,
+            };
+          })()
+        `),
+      4000,
+      50,
+      `hub ${hubTab} full-height layout`
+    );
+    assert.ok(hubMetrics.hubH >= 795, `Expected ${hubTab} hub height >= 795, got ${hubMetrics.hubH}`);
+    assert.ok(hubMetrics.bodyBottom >= 790, `Expected ${hubTab} body bottom >= 790, got ${hubMetrics.bodyBottom}`);
+    assert.equal(hubMetrics.listMaxH, 'none', `List #${listId} must not be capped (found max-height: ${hubMetrics.listMaxH})`);
+    if (hubTab === 'history' || hubTab === 'bookmarks') {
+      assert.ok(hubMetrics.listH > 400, `Expected #${listId} height > 400 with 16 items (was capped at ~220px), got ${hubMetrics.listH}`);
+    }
+  }
+
+  // Verify Saved Logins opens full-height on mobile from Menu & list is uncapped
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-menu-passwords').click();`);
+  const loginsMetrics = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const dr = document.getElementById('automation-drawer');
+          const pl = document.getElementById('panel-logins');
+          const vl = document.getElementById('vault-list');
+          if (dr.classList.contains('collapsed') || !pl.classList.contains('active')) return null;
+          return {
+            snap: dr.dataset.snap,
+            drawerH: Math.round(dr.getBoundingClientRect().height),
+            vaultMaxH: getComputedStyle(vl).maxHeight,
+          };
+        })()
+      `),
+    4000,
+    50,
+    'Saved Logins full-height layout'
+  );
+  assert.equal(loginsMetrics.snap, 'full');
+  assert.ok(loginsMetrics.drawerH >= 790, `Expected Saved Logins drawer height >= 790 at 360x800, got ${loginsMetrics.drawerH}`);
+  assert.equal(loginsMetrics.vaultMaxH, 'none', 'Vault list must not be capped inside full drawer');
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-sheet-close').click();`);
+
+  // Verify Start Page spans full 100dvh at 360x800, 412x915, and Desktop 1440x920 (and History/Hub scrolls full height on 412x915 & Desktop)
+  const homeTab = createTab(demoServer.baseUrl, true);
+  await waitFor(() => !homeTab.isLoading && homeTab.url.startsWith(demoServer.baseUrl), 10000, 80, 'Start Page load');
+  for (const [vw, vh] of [[360, 800], [412, 915], [1440, 920]]) {
+    await resizeAndSync(vw, vh);
+    const startMetrics = await waitFor(
+      async () => {
+        const m = await homeTab.view.webContents.executeJavaScript(`
+          ({
+            bodyH: Math.round(document.body.getBoundingClientRect().height),
+            viewH: window.innerHeight,
+            viewW: window.innerWidth,
+          })
+        `);
+        return m.viewW === vw ? m : null;
+      },
+      4000,
+      50,
+      `Start Page full viewport ${vw}x${vh}`
+    );
+    assert.ok(startMetrics.bodyH >= startMetrics.viewH - 2, `Start Page at ${vw}x${vh} should span full viewport height (${startMetrics.bodyH} vs ${startMetrics.viewH})`);
+
+    await mainWindow.webContents.executeJavaScript(`
+      document.getElementById('btn-browser-menu').click();
+      document.querySelector('.htab[data-hub="history"]').click();
+    `);
+    const hCheck = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const hub = document.getElementById('browser-hub');
+            const body = hub.querySelector('.hub-body');
+            if (hub.classList.contains('hidden')) return null;
+            return {
+              hubH: Math.round(hub.getBoundingClientRect().height),
+              bodyBottom: Math.round(body.getBoundingClientRect().bottom),
+              listMaxH: getComputedStyle(document.getElementById('hist-list')).maxHeight,
+            };
+          })()
+        `),
+      3000,
+      50,
+      `History full height at ${vw}x${vh}`
+    );
+    assert.ok(hCheck.hubH >= vh - 5, `History hub should span ${vh}px at ${vw}x${vh}, got ${hCheck.hubH}`);
+    assert.ok(hCheck.bodyBottom >= vh - 10, `History body bottom should reach ~${vh}px at ${vw}x${vh}, got ${hCheck.bodyBottom}`);
+    assert.equal(hCheck.listMaxH, 'none');
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+  }
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 

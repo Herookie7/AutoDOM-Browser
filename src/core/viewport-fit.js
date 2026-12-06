@@ -17,6 +17,7 @@
       width: 100% !important;
       max-width: 100vw !important;
       min-width: 0 !important;
+      min-height: 100% !important;
       overflow-x: hidden !important;
       scrollbar-width: thin;
       box-sizing: border-box !important;

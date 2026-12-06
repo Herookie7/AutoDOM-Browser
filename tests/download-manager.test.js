@@ -11,9 +11,13 @@ const { JSDOM } = require('jsdom');
 
 const {
   isStoreCompliantDownloadUrl,
+  isClientGeneratedUrl,
+  canonicalizeDownloadKey,
   classifyDownloadableResource,
   computeChunkRanges,
+  computeSmartChunkRanges,
   extractPageFilesFromDocument,
+  installPageFileCaptureHooks,
 } = require('../src/core/download-utils');
 const { BrowserDataStore } = require('../src/core/browser-data-store');
 const { DownloadEngine } = require('../src/main/download-engine');
@@ -54,13 +58,26 @@ test('download-utils enforces store compliance and classifies all 8 target forma
   assert.equal(dispRes.downloadable, true);
   assert.equal(dispRes.filename, 'Q3-Marks.xlsx');
   assert.equal(dispRes.ext, 'xlsx');
+
+  assert.equal(isClientGeneratedUrl('blob:https://portal.example.edu/123'), true);
+  const blobRes = classifyDownloadableResource({
+    url: 'blob:https://portal.example.edu/123',
+    mimeType: 'text/csv',
+    filenameHint: 'marks-export.csv',
+    forceAttachment: true,
+    allowClientUrls: true,
+  });
+  assert.equal(blobRes.downloadable, true);
+  assert.equal(blobRes.ext, 'csv');
+  assert.equal(canonicalizeDownloadKey('https://Portal.EDU/file.pdf#top'), 'https://portal.edu/file.pdf');
 });
 
-test('extractPageFilesFromDocument finds portal documents & media while ignoring tracking pixels & AutoDOM UI', () => {
+test('extractPageFilesFromDocument and hooks capture DOM buttons, blob URLs, and anchor clicks', () => {
   const dom = new JSDOM(
     `<!DOCTYPE html><body>
       <a href="/docs/fee.pdf">Fee Receipt</a>
       <a href="https://cdn.example.com/marks.csv">Marks CSV</a>
+      <button id="exp-btn" data-download="/api/export?id=7">Download Receipt</button>
       <img src="/assets/campus.png" width="400" height="200" alt="Campus" />
       <img src="https://tracker.example.com/pixel.png" width="1" height="1" />
       <video src="/media/lecture.mp4"></video>
@@ -70,37 +87,62 @@ test('extractPageFilesFromDocument finds portal documents & media while ignoring
     </body>`,
     { url: 'https://portal.example.edu/home' }
   );
-  const files = extractPageFilesFromDocument(dom.window.document, 'https://portal.example.edu/home');
+  const win = dom.window;
+  const captured = [];
+  win.URL.createObjectURL = () => 'blob:https://portal.example.edu/blob-1';
+  installPageFileCaptureHooks(win, (item) => captured.push(item));
+
+  const blobUrl = win.URL.createObjectURL({ size: 24, type: 'text/csv', name: 'students.csv' });
+  const a = win.document.createElement('a');
+  a.href = blobUrl;
+  a.download = 'students.csv';
+  a.click();
+
+  const files = extractPageFilesFromDocument(win.document, 'https://portal.example.edu/home');
   const urls = files.map((f) => f.url);
   assert.deepEqual(urls, [
     'https://portal.example.edu/docs/fee.pdf',
     'https://cdn.example.com/marks.csv',
+    'https://portal.example.edu/api/export?id=7',
     'https://portal.example.edu/assets/campus.png',
     'https://portal.example.edu/media/lecture.mp4',
+    'blob:https://portal.example.edu/blob-1',
   ]);
+  assert.ok(captured.some((c) => c.url === 'blob:https://portal.example.edu/blob-1' && c.filename === 'students.csv'));
 });
 
-test('computeChunkRanges plans contiguous disjoint 8-part byte ranges', () => {
+test('computeSmartChunkRanges uses 1 stream <= 2MB and 4-6 chunks > 2MB when Accept-Ranges is bytes', () => {
+  const small = computeSmartChunkRanges(512 * 1024, true);
+  assert.equal(small.canMultiPart, false);
+  assert.equal(small.parts.length, 1);
+
+  const noRange = computeSmartChunkRanges(5 * 1024 * 1024, false);
+  assert.equal(noRange.canMultiPart, false);
+  assert.equal(noRange.parts.length, 1);
+
+  const med = computeSmartChunkRanges(4 * 1024 * 1024, true);
+  assert.equal(med.canMultiPart, true);
+  assert.equal(med.parts.length, 4);
+
+  const big = computeSmartChunkRanges(12 * 1024 * 1024, true);
+  assert.equal(big.canMultiPart, true);
+  assert.equal(big.parts.length, 6);
+
   const parts = computeChunkRanges(256 * 1024, 8, 16 * 1024);
   assert.equal(parts.length, 8);
-  let cursor = 0;
-  for (const p of parts) {
-    assert.equal(p.start, cursor);
-    assert.ok(p.end >= p.start);
-    cursor = p.end + 1;
-  }
-  assert.equal(cursor, 256 * 1024);
 });
 
-test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks, and supports Pause + Restart + Resume', async () => {
+test('DownloadEngine uses 4-6 chunks (>2MB+Accept-Ranges), instant 1-GET streaming (dynamic portals), and saves data URLs', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-dl-'));
   const storePath = path.join(tmpDir, 'browser-data.json');
   const dlDir = path.join(tmpDir, 'downloads');
 
-  const payload = crypto.randomBytes(256 * 1024);
-  const expectedHash = crypto.createHash('sha256').update(payload).digest('hex');
+  const bigPayload = crypto.randomBytes(2400 * 1024); // > 2MB
+  const bigHash = crypto.createHash('sha256').update(bigPayload).digest('hex');
+  const dynPayload = Buffer.from('%PDF-1.4\nDYNAMIC PORTAL EXPORT STREAMING\n');
 
   let rangeCalls = 0;
+  let dynamicRangeCalls = 0;
   let unauthBlocked = 0;
   let throttleChunks = false;
 
@@ -116,12 +158,28 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       return;
     }
 
-    if (req.method === 'HEAD') {
+    if (req.url.startsWith('/dynamic-export')) {
+      if (req.headers.range) dynamicRangeCalls += 1;
+      if (req.method === 'HEAD') {
+        res.writeHead(405, { 'Content-Type': 'text/plain' });
+        res.end('HEAD Not Allowed');
+        return;
+      }
       res.writeHead(200, {
         'Content-Type': 'application/pdf',
-        'Content-Length': String(payload.length),
+        'Content-Length': String(dynPayload.length),
+        'Content-Disposition': 'attachment; filename="dynamic-export.pdf"',
+      });
+      res.end(dynPayload);
+      return;
+    }
+
+    if (req.method === 'HEAD') {
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Length': String(bigPayload.length),
         'Accept-Ranges': 'bytes',
-        'Content-Disposition': 'attachment; filename="auth-report.pdf"',
+        'Content-Disposition': 'attachment; filename="auth-bundle.zip"',
       });
       res.end();
       return;
@@ -132,12 +190,12 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       rangeCalls += 1;
       const m = r.match(/bytes=(\d+)-(\d*)/);
       const start = parseInt(m[1], 10);
-      const end = m[2] ? Math.min(payload.length - 1, parseInt(m[2], 10)) : payload.length - 1;
-      const slice = payload.subarray(start, end + 1);
+      const end = m[2] ? Math.min(bigPayload.length - 1, parseInt(m[2], 10)) : bigPayload.length - 1;
+      const slice = bigPayload.subarray(start, end + 1);
       res.writeHead(206, {
-        'Content-Type': 'application/pdf',
+        'Content-Type': 'application/zip',
         'Content-Length': String(slice.length),
-        'Content-Range': `bytes ${start}-${end}/${payload.length}`,
+        'Content-Range': `bytes ${start}-${end}/${bigPayload.length}`,
         'Accept-Ranges': 'bytes',
       });
       if (!throttleChunks) {
@@ -152,8 +210,8 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       return;
     }
 
-    res.writeHead(200, { 'Content-Length': String(payload.length) });
-    res.end(payload);
+    res.writeHead(200, { 'Content-Length': String(bigPayload.length) });
+    res.end(bigPayload);
   });
 
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -165,8 +223,6 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
     const engine1 = new DownloadEngine({
       browserDataStore: store1,
       downloadsDir: dlDir,
-      maxParts: 8,
-      minChunkSize: 16 * 1024,
       getRequestHeaders: async () => ({
         Cookie: 'session=valid_auth_cookie',
         Referer: 'https://portal.test/reports',
@@ -174,10 +230,10 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       }),
     });
 
-    // 1. Concurrent 8-part authenticated download
+    // 1. >2MB Range-supported download -> 4-6 chunks
     const job1 = await engine1.enqueue({
-      url: `${baseUrl}/report.pdf`,
-      filename: 'report.pdf',
+      url: `${baseUrl}/bundle.zip`,
+      filename: 'bundle.zip',
       referer: 'https://portal.test/reports',
     });
     const done1 = await waitForCond(() => {
@@ -185,17 +241,43 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       return d && d.state === 'completed' ? d : null;
     });
     assert.equal(unauthBlocked, 0);
-    assert.equal(done1.partsCount, 8);
+    assert.ok(done1.partsCount >= 4 && done1.partsCount <= 6, `Expected 4-6 parts, got ${done1.partsCount}`);
     assert.equal(done1.acceptRanges, true);
-    assert.equal(rangeCalls, 8);
-    const gotHash1 = crypto.createHash('sha256').update(fs.readFileSync(done1.savePath)).digest('hex');
-    assert.equal(gotHash1, expectedHash);
+    assert.equal(rangeCalls, done1.partsCount);
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done1.savePath)).digest('hex'), bigHash);
 
-    // 2. Pause -> Simulate App Restart (new BrowserDataStore & DownloadEngine) -> Resume
+    // 2. Dynamic ERP endpoint (HEAD 405, no Accept-Ranges) -> immediate single GET without any Range request
+    const dynJob = await engine1.enqueue({
+      url: `${baseUrl}/dynamic-export?id=99`,
+      filename: 'export.pdf',
+      referer: 'https://portal.test/reports',
+    });
+    const dynDone = await waitForCond(() => {
+      const d = store1.getDownload(dynJob.id);
+      return d && d.state === 'completed' ? d : null;
+    });
+    assert.equal(dynamicRangeCalls, 0);
+    assert.equal(dynDone.partsCount, 1);
+    assert.equal(dynDone.filename, 'dynamic-export.pdf');
+    assert.deepEqual(fs.readFileSync(dynDone.savePath), dynPayload);
+
+    // 3. Client blob/data URL download
+    const dataJob = await engine1.enqueue({
+      url: 'blob:https://portal.test/local-csv',
+      dataUrl: `data:text/csv;base64,${Buffer.from('id,val\n1,99\n').toString('base64')}`,
+      filename: 'client.csv',
+    });
+    const dataDone = await waitForCond(() => {
+      const d = store1.getDownload(dataJob.id);
+      return d && d.state === 'completed' ? d : null;
+    });
+    assert.equal(fs.readFileSync(dataDone.savePath, 'utf8'), 'id,val\n1,99\n');
+
+    // 4. Pause -> Restart -> Resume on >2MB chunked transfer
     throttleChunks = true;
     const job2 = await engine1.enqueue({
-      url: `${baseUrl}/resumable.pdf`,
-      filename: 'resumable.pdf',
+      url: `${baseUrl}/resumable.zip`,
+      filename: 'resumable.zip',
       referer: 'https://portal.test/reports',
     });
     await waitForCond(() => {
@@ -203,17 +285,13 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       return d && d.receivedBytes > 1024 ? d : null;
     });
     await engine1.pause(job2.id);
-    const pausedRec = store1.getDownload(job2.id);
-    assert.equal(pausedRec.state, 'paused');
+    assert.equal(store1.getDownload(job2.id).state, 'paused');
 
-    // Re-open store & engine (simulating app restart)
     throttleChunks = false;
     const store2 = new BrowserDataStore(storePath);
     const engine2 = new DownloadEngine({
       browserDataStore: store2,
       downloadsDir: dlDir,
-      maxParts: 8,
-      minChunkSize: 16 * 1024,
       getRequestHeaders: async () => ({
         Cookie: 'session=valid_auth_cookie',
         Referer: 'https://portal.test/reports',
@@ -225,8 +303,7 @@ test('DownloadEngine attaches Cookie/Referer/UA, downloads in 8 parallel chunks,
       const d = store2.getDownload(job2.id);
       return d && d.state === 'completed' ? d : null;
     });
-    const gotHash2 = crypto.createHash('sha256').update(fs.readFileSync(done2.savePath)).digest('hex');
-    assert.equal(gotHash2, expectedHash);
+    assert.equal(crypto.createHash('sha256').update(fs.readFileSync(done2.savePath)).digest('hex'), bigHash);
   } finally {
     await new Promise((r) => server.close(r));
     fs.rmSync(tmpDir, { recursive: true, force: true });

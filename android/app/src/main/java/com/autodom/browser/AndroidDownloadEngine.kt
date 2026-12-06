@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.os.Build
 import android.provider.MediaStore
+import android.util.Base64
 import android.webkit.CookieManager
 import android.webkit.URLUtil
 import org.json.JSONArray
@@ -13,6 +14,7 @@ import java.io.FileInputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLDecoder
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -25,8 +27,14 @@ class AndroidDownloadEngine(
     private val onUpdated: (JSONArray) -> Unit,
     private val onToast: (String, Boolean) -> Unit
 ) {
-    private val coordinator = Executors.newCachedThreadPool()
-    private val partExecutor = Executors.newFixedThreadPool(16)
+    companion object {
+        const val MULTIPART_THRESHOLD_BYTES = 2L * 1024L * 1024L
+        const val IO_BUFFER_SIZE = 64 * 1024
+    }
+
+    private val coordinator = Executors.newFixedThreadPool(3)
+    private val controlExecutor = Executors.newCachedThreadPool()
+    private val partExecutor = Executors.newFixedThreadPool(12)
     private val activeRuns = ConcurrentHashMap<String, ActiveRun>()
 
     init {
@@ -59,14 +67,23 @@ class AndroidDownloadEngine(
         return candidate
     }
 
-    private fun attachAuthHeaders(conn: HttpURLConnection, url: String, referer: String, userAgent: String, isPrivate: Boolean) {
+    private fun attachAuthHeaders(
+        conn: HttpURLConnection,
+        url: String,
+        referer: String,
+        userAgent: String,
+        cookieOverride: String,
+        isPrivate: Boolean
+    ) {
         if (!isPrivate) {
             try {
-                val cookie = CookieManager.getInstance().getCookie(url)
-                if (!cookie.isNullOrBlank()) conn.setRequestProperty("Cookie", cookie)
+                val cookie = cookieOverride.ifBlank { CookieManager.getInstance().getCookie(url) ?: "" }
+                if (cookie.isNotBlank()) conn.setRequestProperty("Cookie", cookie)
             } catch (_: Exception) {
-                // ignore cookie error
+                if (cookieOverride.isNotBlank()) conn.setRequestProperty("Cookie", cookieOverride)
             }
+        } else if (cookieOverride.isNotBlank()) {
+            conn.setRequestProperty("Cookie", cookieOverride)
         }
         if (referer.isNotBlank()) conn.setRequestProperty("Referer", referer)
         if (userAgent.isNotBlank()) conn.setRequestProperty("User-Agent", userAgent)
@@ -77,9 +94,12 @@ class AndroidDownloadEngine(
         method: String,
         referer: String,
         userAgent: String,
+        cookieOverride: String,
         isPrivate: Boolean,
         rangeHeader: String? = null,
-        run: ActiveRun? = null
+        run: ActiveRun? = null,
+        connectTimeoutMs: Int = 15000,
+        readTimeoutMs: Int = 30000
     ): Pair<HttpURLConnection, String> {
         var currentUrl = rawUrl
         var curMethod = method
@@ -87,9 +107,9 @@ class AndroidDownloadEngine(
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = curMethod
-                connectTimeout = 15000
-                readTimeout = 30000
-                attachAuthHeaders(this, currentUrl, referer, userAgent, isPrivate)
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                attachAuthHeaders(this, currentUrl, referer, userAgent, cookieOverride, isPrivate)
                 if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
             }
             if (run != null) {
@@ -125,11 +145,28 @@ class AndroidDownloadEngine(
         url: String,
         referer: String,
         userAgent: String,
+        cookieOverride: String,
+        knownSizeBytes: Long,
+        knownAcceptRanges: Boolean?,
         isPrivate: Boolean,
         run: ActiveRun
     ): ProbeResult {
+        if (knownAcceptRanges == false || (knownSizeBytes in 1L..MULTIPART_THRESHOLD_BYTES)) {
+            return ProbeResult(url, knownSizeBytes, knownAcceptRanges == true, "", "")
+        }
         try {
-            val (conn, finalUrl) = openWithRedirects(url, "HEAD", referer, userAgent, isPrivate, null, run)
+            val (conn, finalUrl) = openWithRedirects(
+                url,
+                "HEAD",
+                referer,
+                userAgent,
+                cookieOverride,
+                isPrivate,
+                null,
+                run,
+                connectTimeoutMs = 8000,
+                readTimeoutMs = 8000
+            )
             val code = conn.responseCode
             val len = conn.contentLengthLong.coerceAtLeast(0L)
             val ar = conn.getHeaderField("Accept-Ranges") ?: ""
@@ -143,38 +180,25 @@ class AndroidDownloadEngine(
             if (run.paused.get() || run.cancelled.get()) throw RuntimeException("ABORTED")
         }
 
-        val (conn, finalUrl) = openWithRedirects(url, "GET", referer, userAgent, isPrivate, "bytes=0-0", run)
-        val code = conn.responseCode
-        val contentRange = conn.getHeaderField("Content-Range") ?: ""
-        val ar = conn.getHeaderField("Accept-Ranges") ?: ""
-        val ct = (conn.contentType ?: "").substringBefore(';').trim()
-        val cd = conn.getHeaderField("Content-Disposition") ?: ""
-        var total = conn.contentLengthLong.coerceAtLeast(0L)
-        var accepts = false
-        if (code == 206) {
-            accepts = true
-            Regex("/(\\d+)\\s*$").find(contentRange)?.groupValues?.getOrNull(1)?.toLongOrNull()?.let {
-                total = it
-            }
-        } else if (ar.contains("bytes", ignoreCase = true) && total > 0L) {
-            accepts = true
-        }
-        conn.disconnect()
-        if (code >= 400) throw RuntimeException("HTTP $code")
-        return ProbeResult(finalUrl, total, accepts, ct, cd)
+        // Dynamic endpoints frequently reject HEAD (405/403); stream directly with a single persistent GET
+        return ProbeResult(url, 0L, false, "", "")
     }
 
-    private fun computeParts(totalBytes: Long, maxParts: Int = 8, minChunkSize: Long = 16 * 1024L): JSONArray {
+    private fun computeSmartParts(totalBytes: Long, canMultiPart: Boolean): JSONArray {
         val arr = JSONArray()
-        if (totalBytes <= 0L) {
-            arr.put(JSONObject().put("index", 0).put("start", 0L).put("end", -1L).put("downloaded", 0L).put("done", false))
+        if (!canMultiPart || totalBytes <= MULTIPART_THRESHOLD_BYTES) {
+            arr.put(
+                JSONObject()
+                    .put("index", 0)
+                    .put("start", 0L)
+                    .put("end", if (totalBytes > 0L) totalBytes - 1 else -1L)
+                    .put("downloaded", 0L)
+                    .put("done", false)
+            )
             return arr
         }
-        if (totalBytes < minChunkSize * 2) {
-            arr.put(JSONObject().put("index", 0).put("start", 0L).put("end", totalBytes - 1).put("downloaded", 0L).put("done", false))
-            return arr
-        }
-        val count = (totalBytes / minChunkSize).toInt().coerceIn(1, maxParts)
+        // Use 4 chunks for 2-8 MB and 6 chunks above 8 MB
+        val count = if (totalBytes >= 8L * 1024L * 1024L) 6 else 4
         val chunkSize = (totalBytes + count - 1) / count
         for (i in 0 until count) {
             val start = i * chunkSize
@@ -185,18 +209,41 @@ class AndroidDownloadEngine(
         return arr
     }
 
+    private fun decodeDataUrl(dataUrl: String): ByteArray {
+        val comma = dataUrl.indexOf(',')
+        if (comma < 0) throw IllegalArgumentException("Invalid data URL")
+        val meta = dataUrl.substring(0, comma)
+        val body = dataUrl.substring(comma + 1)
+        return if (meta.contains(";base64", ignoreCase = true)) {
+            Base64.decode(body, Base64.DEFAULT)
+        } else {
+            try {
+                URLDecoder.decode(body, "UTF-8").toByteArray(Charsets.UTF_8)
+            } catch (_: Exception) {
+                body.toByteArray(Charsets.UTF_8)
+            }
+        }
+    }
+
     fun enqueue(
         url: String,
         filename: String = "",
         mimeType: String = "",
         referer: String = "",
         userAgent: String = "",
-        isPrivate: Boolean = false
+        isPrivate: Boolean = false,
+        cookieOverride: String = "",
+        sizeBytes: Long = 0L,
+        acceptRanges: Boolean? = null,
+        dataUrl: String = ""
     ): JSONObject {
-        if (!AndroidBrowserDataStore.isStoreCompliantDownloadUrl(url)) {
+        val isClient = AndroidBrowserDataStore.isClientGeneratedUrl(url) || dataUrl.isNotBlank()
+        if (!isClient && !AndroidBrowserDataStore.isStoreCompliantDownloadUrl(url)) {
             throw IllegalArgumentException("URL rejected by store compliance filter")
         }
-        val guess = filename.ifBlank { URLUtil.guessFileName(url, null, mimeType) }
+        val guess = filename.ifBlank {
+            if (isClient) "portal-export" else URLUtil.guessFileName(url, null, mimeType)
+        }
         val targetFile = allocateUniqueFile(guess)
         val rec = store.addDownload(
             JSONObject()
@@ -204,11 +251,11 @@ class AndroidDownloadEngine(
                 .put("url", url)
                 .put("referer", referer)
                 .put("mimeType", mimeType)
-                .put("totalBytes", 0L)
+                .put("totalBytes", sizeBytes.coerceAtLeast(0L))
                 .put("receivedBytes", 0L)
                 .put("savePath", targetFile.absolutePath)
-                .put("state", "in_progress")
-                .put("acceptRanges", false)
+                .put("state", "queued")
+                .put("acceptRanges", acceptRanges == true)
                 .put("partsCount", 1)
                 .put("parts", JSONArray())
                 .put("speedBps", 0L)
@@ -219,14 +266,27 @@ class AndroidDownloadEngine(
         onUpdated(store.listDownloads())
 
         val id = rec.getString("id")
-        coordinator.submit { runWorker(id, referer, userAgent, isPrivate, isResume = false) }
+        val effectiveDataUrl = dataUrl.ifBlank { if (url.startsWith("data:", ignoreCase = true)) url else "" }
+        coordinator.submit {
+            runWorker(
+                id = id,
+                referer = referer,
+                userAgent = userAgent,
+                cookieOverride = cookieOverride,
+                knownSizeBytes = sizeBytes,
+                knownAcceptRanges = acceptRanges,
+                dataUrl = effectiveDataUrl,
+                isPrivate = isPrivate,
+                isResume = false
+            )
+        }
         return rec
     }
 
     fun pause(id: String): JSONObject? {
         activeRuns[id]?.let { run ->
             run.paused.set(true)
-            coordinator.execute {
+            controlExecutor.execute {
                 synchronized(run.connections) {
                     run.connections.forEach { try { it.disconnect() } catch (_: Exception) {} }
                 }
@@ -242,9 +302,21 @@ class AndroidDownloadEngine(
         if (rec.optString("state") == "completed" || activeRuns.containsKey(id)) return rec
         val effReferer = referer.ifBlank { rec.optString("referer") }
         val isPrivate = rec.optBoolean("isPrivate", false)
-        val next = store.updateDownload(id, JSONObject().put("state", "in_progress").put("error", "").put("speedBps", 0L))
+        val next = store.updateDownload(id, JSONObject().put("state", "queued").put("error", "").put("speedBps", 0L))
         onUpdated(store.listDownloads())
-        coordinator.submit { runWorker(id, effReferer, userAgent, isPrivate, isResume = true) }
+        coordinator.submit {
+            runWorker(
+                id = id,
+                referer = effReferer,
+                userAgent = userAgent,
+                cookieOverride = "",
+                knownSizeBytes = rec.optLong("totalBytes", 0L),
+                knownAcceptRanges = if (rec.optBoolean("acceptRanges", false)) true else null,
+                dataUrl = "",
+                isPrivate = isPrivate,
+                isResume = true
+            )
+        }
         return next
     }
 
@@ -253,7 +325,7 @@ class AndroidDownloadEngine(
     fun cancel(id: String): Boolean {
         activeRuns[id]?.let { run ->
             run.cancelled.set(true)
-            coordinator.execute {
+            controlExecutor.execute {
                 synchronized(run.connections) {
                     run.connections.forEach { try { it.disconnect() } catch (_: Exception) {} }
                 }
@@ -269,13 +341,55 @@ class AndroidDownloadEngine(
         return ok
     }
 
-    private fun runWorker(id: String, referer: String, userAgent: String, isPrivate: Boolean, isResume: Boolean) {
+    private fun runWorker(
+        id: String,
+        referer: String,
+        userAgent: String,
+        cookieOverride: String,
+        knownSizeBytes: Long,
+        knownAcceptRanges: Boolean?,
+        dataUrl: String,
+        isPrivate: Boolean,
+        isResume: Boolean
+    ) {
         val rec = store.getDownload(id) ?: return
+        if (rec.optString("state") == "paused") return
         val run = ActiveRun(id = id)
         activeRuns[id] = run
 
         try {
-            val probe = probeResource(rec.getString("url"), referer, userAgent, isPrivate, run)
+            val rawUrl = rec.getString("url")
+            if (AndroidBrowserDataStore.isClientGeneratedUrl(rawUrl) || dataUrl.isNotBlank()) {
+                val payloadUrl = dataUrl.ifBlank { rawUrl }
+                if (!payloadUrl.startsWith("data:", ignoreCase = true)) {
+                    throw RuntimeException("Blob download unavailable before save")
+                }
+                val bytes = decodeDataUrl(payloadUrl)
+                val targetFile = File(rec.getString("savePath"))
+                targetFile.parentFile?.mkdirs()
+                targetFile.writeBytes(bytes)
+                exportToPublicMediaStore(targetFile, rec.optString("mimeType"))
+                val singlePart = computeSmartParts(bytes.size.toLong(), false).apply {
+                    getJSONObject(0).put("downloaded", bytes.size.toLong()).put("done", true)
+                }
+                store.updateDownload(
+                    id,
+                    JSONObject()
+                        .put("receivedBytes", bytes.size.toLong())
+                        .put("totalBytes", bytes.size.toLong())
+                        .put("acceptRanges", false)
+                        .put("partsCount", 1)
+                        .put("parts", singlePart)
+                        .put("speedBps", 0L)
+                        .put("state", "completed")
+                        .put("error", "")
+                )
+                onUpdated(store.listDownloads())
+                onToast("Downloaded ${targetFile.name}", false)
+                return
+            }
+
+            val probe = probeResource(rawUrl, referer, userAgent, cookieOverride, knownSizeBytes, knownAcceptRanges, isPrivate, run)
             if (run.paused.get() || run.cancelled.get()) return
 
             val effectiveUrl = probe.finalUrl
@@ -286,24 +400,27 @@ class AndroidDownloadEngine(
                     targetFile = allocateUniqueFile(cdName)
                 }
             }
-            val partFile = File("${targetFile.absolutePath}.part")
+            val partFile = File("${rec.getString("savePath")}.part")
 
-            val minChunk = 16 * 1024L
-            val canMultiPart = probe.acceptRanges && probe.totalBytes >= minChunk * 2
+            val canMultiPart = probe.acceptRanges && probe.totalBytes > MULTIPART_THRESHOLD_BYTES
             val existingParts = rec.optJSONArray("parts")
             val resumingMulti = isResume &&
                 canMultiPart &&
                 existingParts != null &&
-                existingParts.length() > 0 &&
+                existingParts.length() > 1 &&
                 partFile.exists() &&
                 rec.optLong("totalBytes", 0L) == probe.totalBytes
 
-            val parts = if (resumingMulti) existingParts!! else computeParts(probe.totalBytes, 8, minChunk)
+            val parts = if (resumingMulti) existingParts!! else computeSmartParts(probe.totalBytes, canMultiPart)
+            if (!resumingMulti && isResume && !canMultiPart && rec.optBoolean("acceptRanges", false) && rec.optLong("receivedBytes", 0L) > 0L && partFile.exists()) {
+                parts.getJSONObject(0).put("downloaded", rec.optLong("receivedBytes", 0L))
+            }
 
-            if (!resumingMulti) {
+            if (!resumingMulti && parts.getJSONObject(0).optLong("downloaded", 0L) == 0L) {
                 if (partFile.exists()) partFile.delete()
+                partFile.parentFile?.mkdirs()
                 RandomAccessFile(partFile, "rw").use { raf ->
-                    if (probe.totalBytes > 0L) raf.setLength(probe.totalBytes)
+                    if (canMultiPart && probe.totalBytes > 0L) raf.setLength(probe.totalBytes)
                 }
             }
 
@@ -315,11 +432,10 @@ class AndroidDownloadEngine(
                 id,
                 JSONObject()
                     .put("filename", targetFile.name)
-                    .put("savePath", targetFile.absolutePath)
                     .put("mimeType", probe.mimeType.ifBlank { rec.optString("mimeType") })
                     .put("totalBytes", probe.totalBytes)
                     .put("receivedBytes", initialTotal)
-                    .put("acceptRanges", canMultiPart)
+                    .put("acceptRanges", canMultiPart || probe.acceptRanges)
                     .put("partsCount", parts.length())
                     .put("parts", parts)
                     .put("state", "in_progress")
@@ -332,10 +448,10 @@ class AndroidDownloadEngine(
             fun flushProgress(force: Boolean = false) {
                 val now = System.currentTimeMillis()
                 synchronized(progressLock) {
-                    if (!force && now - run.lastEmitAt < 180L) return
+                    if (!force && now - run.lastEmitAt < 250L) return
                     val totalGot = receivedTotal.get()
                     val dt = (now - run.lastWindowAt).coerceAtLeast(150L) / 1000.0
-                    if (dt >= 0.4) {
+                    if (dt >= 0.45) {
                         val delta = (totalGot - run.lastWindowBytes).coerceAtLeast(0L)
                         run.speedBps = (delta / dt).toLong()
                         run.lastWindowAt = now
@@ -350,11 +466,15 @@ class AndroidDownloadEngine(
                         JSONObject()
                             .put("receivedBytes", totalGot)
                             .put("parts", parts)
-                            .put("speedBps", run.speedBps)
+                            .put("speedBps", run.speedBps),
+                        persistSync = force
                     )
                     onUpdated(store.listDownloads())
                 }
             }
+
+            var resolvedMime = probe.mimeType.ifBlank { rec.optString("mimeType") }
+            var resolvedTotal = probe.totalBytes
 
             val futures = mutableListOf<Future<*>>()
             for (idx in 0 until parts.length()) {
@@ -370,11 +490,20 @@ class AndroidDownloadEngine(
                             pObj.put("done", true)
                             return@submit
                         }
-                        val rangeHeader = if (canMultiPart || (end >= 0 && offset > 0)) {
+                        val rangeHeader = if (canMultiPart || (idx == 0 && offset > 0)) {
                             "bytes=$offset-${if (end >= 0) end.toString() else ""}"
                         } else null
 
-                        val (conn, _) = openWithRedirects(effectiveUrl, "GET", referer, userAgent, isPrivate, rangeHeader, run)
+                        val (conn, finalGetUrl) = openWithRedirects(
+                            effectiveUrl,
+                            "GET",
+                            referer,
+                            userAgent,
+                            cookieOverride,
+                            isPrivate,
+                            rangeHeader,
+                            run
+                        )
                         try {
                             val code = conn.responseCode
                             if (code >= 400) throw RuntimeException("HTTP $code")
@@ -384,9 +513,39 @@ class AndroidDownloadEngine(
                                 downloaded = 0L
                                 partDownloaded[idx] = 0L
                                 receivedTotal.addAndGet(-prev)
+                                RandomAccessFile(partFile, "rw").use { it.setLength(0L) }
                             }
+                            if (!canMultiPart && idx == 0) {
+                                val respLen = conn.contentLengthLong.coerceAtLeast(0L)
+                                val respCt = (conn.contentType ?: "").substringBefore(';').trim()
+                                val respCd = conn.getHeaderField("Content-Disposition") ?: ""
+                                val respAr = (conn.getHeaderField("Accept-Ranges") ?: "").contains("bytes", ignoreCase = true)
+                                val patch = JSONObject()
+                                if (respLen > 0L && resolvedTotal <= 0L) {
+                                    resolvedTotal = if (code == 206) respLen + offset else respLen
+                                    pObj.put("end", resolvedTotal - 1)
+                                    patch.put("totalBytes", resolvedTotal)
+                                }
+                                if (respCt.isNotBlank()) {
+                                    resolvedMime = respCt
+                                    patch.put("mimeType", respCt)
+                                }
+                                if (respAr) patch.put("acceptRanges", true)
+                                if (!isResume && respCd.isNotBlank()) {
+                                    val cdName = URLUtil.guessFileName(finalGetUrl, respCd, respCt)
+                                    if (cdName.isNotBlank() && cdName != targetFile.name) {
+                                        targetFile = allocateUniqueFile(cdName)
+                                        patch.put("filename", targetFile.name)
+                                    }
+                                }
+                                if (patch.length() > 0) {
+                                    store.updateDownload(id, patch, persistSync = false)
+                                    onUpdated(store.listDownloads())
+                                }
+                            }
+
                             var writePos = start + downloaded
-                            val buf = ByteArray(16 * 1024)
+                            val buf = ByteArray(IO_BUFFER_SIZE)
                             RandomAccessFile(partFile, "rw").use { raf ->
                                 raf.seek(writePos)
                                 conn.inputStream.use { inp ->
@@ -435,12 +594,14 @@ class AndroidDownloadEngine(
                 partFile.renameTo(targetFile)
             }
 
-            exportToPublicMediaStore(targetFile, probe.mimeType.ifBlank { rec.optString("mimeType") })
+            exportToPublicMediaStore(targetFile, resolvedMime)
 
-            val finalTotal = if (probe.totalBytes > 0L) probe.totalBytes else receivedTotal.get()
+            val finalTotal = if (resolvedTotal > 0L) resolvedTotal else receivedTotal.get()
             store.updateDownload(
                 id,
                 JSONObject()
+                    .put("filename", targetFile.name)
+                    .put("savePath", targetFile.absolutePath)
                     .put("receivedBytes", finalTotal)
                     .put("totalBytes", finalTotal)
                     .put("parts", parts)
@@ -497,6 +658,7 @@ class AndroidDownloadEngine(
             activeRuns[id]?.paused?.set(true)
         }
         coordinator.shutdownNow()
+        controlExecutor.shutdownNow()
         partExecutor.shutdownNow()
     }
 }

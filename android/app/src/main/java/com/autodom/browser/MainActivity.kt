@@ -50,14 +50,13 @@ class MainActivity : Activity() {
         var containerId: String = "default",
         var blockedCount: Int = 0,
         var blockedPopupsCount: Int = 0,
-        val networkPageFiles: ConcurrentHashMap<String, JSONObject> = ConcurrentHashMap(),
-        var domPageFiles: JSONArray = JSONArray(),
         var xrayVisible: Boolean = false,
         var lastInspection: JSONObject? = null,
         var activeJobId: String? = null,
         var activeToken: String? = null,
         var hudToken: String? = null,
         var loginToken: String? = null,
+        var pageFileToken: String? = null,
         var executingJob: Boolean = false,
         var navigatedDuringRun: Boolean = false,
         var reloadedDuringRun: Boolean = false,
@@ -92,6 +91,7 @@ class MainActivity : Activity() {
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
     private val tabs = LinkedHashMap<String, TabState>()
+    private val pageFilesByTab = ConcurrentHashMap<String, LinkedHashMap<String, JSONObject>>()
     private val tabOrder = mutableListOf<String>()
     private val closedTabs = mutableListOf<JSONObject>()
     private var activeTabId: String? = null
@@ -440,18 +440,62 @@ class MainActivity : Activity() {
                     JSONObject().put("activeMatchOrdinal", ordinal).put("matches", numberOfMatches)
                 )
             }
-            setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
                 try {
                     val curTab = tabs[id]
                     val filename = URLUtil.guessFileName(url, contentDisposition, mimetype)
-                    downloadEngine.enqueue(
-                        url = url,
-                        filename = filename,
-                        mimeType = mimetype ?: "",
-                        referer = curTab?.url ?: "",
-                        userAgent = userAgent ?: "",
-                        isPrivate = curTab?.isPrivate == true
-                    )
+                    val cookieStr = if (curTab?.isPrivate != true && !AndroidBrowserDataStore.isClientGeneratedUrl(url)) {
+                        try { CookieManager.getInstance().getCookie(url) ?: "" } catch (_: Exception) { "" }
+                    } else ""
+                    if (curTab != null) {
+                        val existing = getTabPageFiles(curTab).let { arr ->
+                            val targetKey = AndroidBrowserDataStore.canonicalizeUrl(url)
+                            (0 until arr.length()).mapNotNull { arr.optJSONObject(it) }
+                                .firstOrNull { AndroidBrowserDataStore.canonicalizeUrl(it.optString("url")) == targetKey }
+                        }
+                        val ext = filename.substringAfterLast('.', "").lowercase().ifBlank { "bin" }
+                        val detected = JSONObject()
+                            .put("url", url)
+                            .put("filename", filename)
+                            .put("ext", ext)
+                            .put("kind", when (ext) {
+                                "png", "jpg", "jpeg" -> "image"
+                                "mp4" -> "video"
+                                "xlsx", "xls", "csv" -> "spreadsheet"
+                                "zip" -> "archive"
+                                else -> "document"
+                            })
+                            .put("mimeType", mimetype ?: "")
+                            .put("sizeBytes", maxOf(contentLength, existing?.optLong("sizeBytes", 0L) ?: 0L))
+                            .put("cookies", cookieStr)
+                            .put("referer", curTab.url)
+                            .put("userAgent", userAgent ?: if (curTab.desktopMode) desktopUa else mobileUa)
+                            .put("dataUrl", existing?.optString("dataUrl") ?: if (url.startsWith("data:", ignoreCase = true)) url else "")
+                            .put("source", existing?.optString("source")?.ifBlank { "network" } ?: "network")
+                        upsertTabPageFile(curTab, detected, emitIfNew = true)
+                        downloadEngine.enqueue(
+                            url = url,
+                            filename = filename,
+                            mimeType = mimetype ?: "",
+                            referer = curTab.url,
+                            userAgent = userAgent ?: if (curTab.desktopMode) desktopUa else mobileUa,
+                            isPrivate = curTab.isPrivate,
+                            cookieOverride = cookieStr,
+                            sizeBytes = maxOf(0L, contentLength),
+                            dataUrl = detected.optString("dataUrl")
+                        )
+                    } else {
+                        downloadEngine.enqueue(
+                            url = url,
+                            filename = filename,
+                            mimeType = mimetype ?: "",
+                            referer = "",
+                            userAgent = userAgent ?: "",
+                            isPrivate = false,
+                            cookieOverride = cookieStr,
+                            sizeBytes = maxOf(0L, contentLength)
+                        )
+                    }
                 } catch (e: Exception) {
                     sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", e.message ?: "Download could not start"))
                 }
@@ -510,8 +554,8 @@ class MainActivity : Activity() {
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
                 AndroidBrowserDataStore.detectDownloadableFromUrl(reqUrl)?.let { detected ->
-                    val prev = tab.networkPageFiles.putIfAbsent(reqUrl, detected)
-                    if (prev == null && tab.id == activeTabId) {
+                    val inserted = upsertTabPageFile(tab, detected, emitIfNew = false)
+                    if (inserted && tab.id == activeTabId) {
                         uiHandler.post { emitStateUpdate() }
                     }
                 }
@@ -526,8 +570,7 @@ class MainActivity : Activity() {
                 tab.lastInspection = null
                 tab.blockedCount = 0
                 tab.blockedPopupsCount = 0
-                tab.networkPageFiles.clear()
-                tab.domPageFiles = JSONArray()
+                clearTabPageFiles(tab.id)
                 tab.resumeRunnable?.let { uiHandler.removeCallbacks(it) }
                 tab.resumeRunnable = null
                 emitStateUpdate()
@@ -536,6 +579,7 @@ class MainActivity : Activity() {
             override fun onPageCommitVisible(view: WebView?, url: String?) {
                 super.onPageCommitVisible(view, url)
                 applyViewportMode(tab)
+                installPageFileHooksForTab(tab)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -546,6 +590,7 @@ class MainActivity : Activity() {
                 browserDataStore.recordVisit(tab.url, tab.title, tab.isPrivate)
                 applyPageWebSettings(tab)
                 applyViewportMode(tab)
+                installPageFileHooksForTab(tab)
                 syncShieldsCosmetic(tab)
                 scanTabPageFiles(tab.id) { emitStateUpdate() }
                 syncChromePillForTab(tab)
@@ -610,6 +655,7 @@ class MainActivity : Activity() {
         pageContainer.removeView(tab.webView)
         tab.webView.destroy()
         tabs.remove(tabId)
+        clearTabPageFiles(tabId)
         tabOrder.remove(tabId)
 
         if (tabOrder.isEmpty()) {
@@ -654,6 +700,10 @@ class MainActivity : Activity() {
           },
           loginCapture: (token, payload) => {
             window.__autodomPageBridge.loginCapture(token, JSON.stringify(payload || {}));
+            return Promise.resolve(true);
+          },
+          pageFileDetected: (token, payload) => {
+            window.__autodomPageBridge.reportPageFile(token, JSON.stringify(payload || {}));
             return Promise.resolve(true);
           }
         };
@@ -751,23 +801,108 @@ class MainActivity : Activity() {
         evalAsyncInWebView(tab.webView, js) { _, _, _ -> }
     }
 
+    private fun clearTabPageFiles(tabId: String?) {
+        if (tabId.isNullOrBlank()) return
+        pageFilesByTab.remove(tabId)
+    }
+
+    private fun upsertTabPageFile(tab: TabState, rawItem: JSONObject, emitIfNew: Boolean = false): Boolean {
+        val rawUrl = rawItem.optString("url").trim()
+        if (rawUrl.isEmpty()) return false
+        val map = pageFilesByTab.getOrPut(tab.id) { LinkedHashMap() }
+        val key = rawItem.optString("canonicalKey").ifBlank { AndroidBrowserDataStore.canonicalizeUrl(rawUrl) }
+        if (key.isEmpty()) return false
+
+        val ua = rawItem.optString("userAgent").ifBlank { if (tab.desktopMode) desktopUa else mobileUa }
+        val referer = rawItem.optString("referer").ifBlank { tab.url }
+        val cookieStr = rawItem.optString("cookies").ifBlank {
+            if (!tab.isPrivate && !AndroidBrowserDataStore.isClientGeneratedUrl(rawUrl)) {
+                try { CookieManager.getInstance().getCookie(rawUrl) ?: "" } catch (_: Exception) { "" }
+            } else ""
+        }
+
+        val genericRegex = Regex("^portal[-_]file(?:\\.[^.]+)?$", RegexOption.IGNORE_CASE)
+        val wasNew: Boolean
+        synchronized(map) {
+            val prev = map[key]
+            wasNew = (prev == null)
+            val prevName = prev?.optString("filename").orEmpty()
+            val incName = rawItem.optString("filename").trim()
+            val resolvedName = if (prevName.isNotBlank() && !genericRegex.matches(prevName) && (incName.isBlank() || genericRegex.matches(incName))) {
+                prevName
+            } else {
+                incName.ifBlank { prevName.ifBlank { "portal-file" } }
+            }
+            val sizeBytes = maxOf(
+                rawItem.optLong("sizeBytes", 0L),
+                rawItem.optLong("size", 0L),
+                prev?.optLong("sizeBytes", 0L) ?: 0L
+            )
+            val merged = JSONObject().apply {
+                put("tabId", tab.id)
+                put("canonicalKey", key)
+                put("url", rawUrl)
+                put("filename", resolvedName)
+                put("ext", rawItem.optString("ext").ifBlank { prev?.optString("ext") ?: "bin" })
+                put("kind", rawItem.optString("kind").ifBlank { prev?.optString("kind") ?: "document" })
+                put("mimeType", rawItem.optString("mimeType").ifBlank { prev?.optString("mimeType") ?: "" })
+                put("sizeBytes", sizeBytes)
+                put("size", sizeBytes)
+                val resolvedAr: Any = when {
+                    rawItem.has("acceptRanges") && !rawItem.isNull("acceptRanges") -> rawItem.optBoolean("acceptRanges")
+                    prev != null && prev.has("acceptRanges") && !prev.isNull("acceptRanges") -> prev.optBoolean("acceptRanges")
+                    else -> JSONObject.NULL
+                }
+                put("acceptRanges", resolvedAr)
+                put("source", rawItem.optString("source").ifBlank { prev?.optString("source") ?: "page" })
+                put("label", if (resolvedName == prevName) (prev?.optString("label")?.ifBlank { resolvedName } ?: resolvedName) else rawItem.optString("label").ifBlank { resolvedName })
+                put("cookies", cookieStr.ifBlank { prev?.optString("cookies") ?: "" })
+                put("referer", referer)
+                put("userAgent", ua)
+                put("dataUrl", rawItem.optString("dataUrl").ifBlank { prev?.optString("dataUrl") ?: "" })
+            }
+            map[key] = merged
+        }
+        if (wasNew && emitIfNew && tab.id == activeTabId) {
+            uiHandler.post { emitStateUpdate() }
+        }
+        return wasNew
+    }
+
     private fun getTabPageFiles(tab: TabState?): JSONArray {
         if (tab == null) return JSONArray()
-        val seen = HashSet<String>()
+        val map = pageFilesByTab[tab.id] ?: return JSONArray()
         val out = JSONArray()
-        for (i in 0 until tab.domPageFiles.length()) {
-            val item = tab.domPageFiles.optJSONObject(i) ?: continue
-            val u = item.optString("url")
-            if (u.isNotEmpty() && seen.add(u)) out.put(item)
-        }
-        for ((u, item) in tab.networkPageFiles.entries) {
-            if (seen.add(u)) out.put(item)
+        synchronized(map) {
+            for (item in map.values) {
+                out.put(JSONObject(item.toString()))
+            }
         }
         return out
     }
 
+    private fun installPageFileHooksForTab(tab: TabState) {
+        val token = tab.pageFileToken ?: UUID.randomUUID().toString().also { tab.pageFileToken = it }
+        val js = """
+          (() => {
+            ${buildPageShimJs()}
+            if (!globalThis.__AutoDomDownloadUtils) { $downloadUtilsSource }
+            if (typeof globalThis.__AutoDomDownloadUtils.installPageFileCaptureHooks === 'function') {
+              globalThis.__AutoDomDownloadUtils.installPageFileCaptureHooks(window, (item) => {
+                if (window.__autodomNativeBridge && typeof window.__autodomNativeBridge.pageFileDetected === 'function') {
+                  window.__autodomNativeBridge.pageFileDetected(${JSONObject.quote(token)}, item);
+                }
+              });
+            }
+            return true;
+          })();
+        """.trimIndent()
+        uiHandler.post { tab.webView.evaluateJavascript(js, null) }
+    }
+
     private fun scanTabPageFiles(tabId: String, callback: (JSONArray) -> Unit) {
         val tab = tabs[tabId] ?: return callback(JSONArray())
+        installPageFileHooksForTab(tab)
         val js = """
           if (!globalThis.__AutoDomDownloadUtils) { $downloadUtilsSource }
           return globalThis.__AutoDomDownloadUtils.extractPageFilesFromDocument(document, location.href);
@@ -775,7 +910,11 @@ class MainActivity : Activity() {
         evalAsyncInWebView(tab.webView, js) { ok, valJson, _ ->
             if (ok) {
                 try {
-                    tab.domPageFiles = JSONArray(valJson)
+                    val arr = JSONArray(valJson)
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        upsertTabPageFile(tab, item, emitIfNew = false)
+                    }
                 } catch (_: Exception) {
                 }
             }
@@ -1223,7 +1362,9 @@ class MainActivity : Activity() {
                     put("blockedPopupsCount", activeTab.blockedPopupsCount)
                     put("shieldsEnabled", activeShields?.optBoolean("shieldsEnabled", true) ?: true)
                     put("isBookmarked", isBookmarked)
-                    put("pageFilesCount", getTabPageFiles(activeTab).length())
+                    val activePageFiles = getTabPageFiles(activeTab)
+                    put("pageFiles", activePageFiles)
+                    put("pageFilesCount", activePageFiles.length())
                 })
             }
             put("activeJob", currentJob ?: JSONObject.NULL)
@@ -1756,13 +1897,31 @@ class MainActivity : Activity() {
                         "browser:downloads-start" -> {
                             val item = JSONObject(payload ?: "{}")
                             val curTab = activeTabId?.let { tabs[it] }
+                            val rawUrl = item.optString("url").trim()
+                            val key = item.optString("canonicalKey").ifBlank { AndroidBrowserDataStore.canonicalizeUrl(rawUrl) }
+                            val stored = curTab?.let { pageFilesByTab[it.id]?.get(key) }
+                            val effUrl = rawUrl.ifBlank { stored?.optString("url") ?: "" }
+                            val ua = item.optString("userAgent").ifBlank {
+                                stored?.optString("userAgent")?.ifBlank { null }
+                                    ?: if (curTab?.desktopMode == true) desktopUa else mobileUa
+                            }
                             val rec = downloadEngine.enqueue(
-                                url = item.optString("url"),
-                                filename = item.optString("filename"),
-                                mimeType = item.optString("mimeType"),
-                                referer = item.optString("referer").ifBlank { curTab?.url ?: "" },
-                                userAgent = if (curTab?.desktopMode == true) desktopUa else mobileUa,
-                                isPrivate = curTab?.isPrivate == true
+                                url = effUrl,
+                                filename = item.optString("filename").ifBlank { stored?.optString("filename") ?: "" },
+                                mimeType = item.optString("mimeType").ifBlank { stored?.optString("mimeType") ?: "" },
+                                referer = item.optString("referer").ifBlank { stored?.optString("referer") ?: curTab?.url ?: "" },
+                                userAgent = ua,
+                                isPrivate = curTab?.isPrivate == true,
+                                cookieOverride = item.optString("cookies").ifBlank { stored?.optString("cookies") ?: "" },
+                                sizeBytes = maxOf(item.optLong("sizeBytes", 0L), stored?.optLong("sizeBytes", 0L) ?: 0L),
+                                acceptRanges = if (item.has("acceptRanges") && !item.isNull("acceptRanges")) {
+                                    item.optBoolean("acceptRanges")
+                                } else if (stored != null && stored.has("acceptRanges") && !stored.isNull("acceptRanges")) {
+                                    stored.optBoolean("acceptRanges")
+                                } else {
+                                    null
+                                },
+                                dataUrl = item.optString("dataUrl").ifBlank { stored?.optString("dataUrl") ?: "" }
                             )
                             resolveShellRequest(reqId, null, rec.toString())
                         }
@@ -1772,17 +1931,33 @@ class MainActivity : Activity() {
                             val started = JSONArray()
                             for (i in 0 until arr.length()) {
                                 val item = arr.optJSONObject(i) ?: continue
-                                val u = item.optString("url")
-                                if (u.isBlank()) continue
+                                val rawUrl = item.optString("url").trim()
+                                if (rawUrl.isBlank()) continue
+                                val key = item.optString("canonicalKey").ifBlank { AndroidBrowserDataStore.canonicalizeUrl(rawUrl) }
+                                val stored = curTab?.let { pageFilesByTab[it.id]?.get(key) }
+                                val ua = item.optString("userAgent").ifBlank {
+                                    stored?.optString("userAgent")?.ifBlank { null }
+                                        ?: if (curTab?.desktopMode == true) desktopUa else mobileUa
+                                }
                                 try {
                                     started.put(
                                         downloadEngine.enqueue(
-                                            url = u,
-                                            filename = item.optString("filename"),
-                                            mimeType = item.optString("mimeType"),
-                                            referer = item.optString("referer").ifBlank { curTab?.url ?: "" },
-                                            userAgent = if (curTab?.desktopMode == true) desktopUa else mobileUa,
-                                            isPrivate = curTab?.isPrivate == true
+                                            url = rawUrl,
+                                            filename = item.optString("filename").ifBlank { stored?.optString("filename") ?: "" },
+                                            mimeType = item.optString("mimeType").ifBlank { stored?.optString("mimeType") ?: "" },
+                                            referer = item.optString("referer").ifBlank { stored?.optString("referer") ?: curTab?.url ?: "" },
+                                            userAgent = ua,
+                                            isPrivate = curTab?.isPrivate == true,
+                                            cookieOverride = item.optString("cookies").ifBlank { stored?.optString("cookies") ?: "" },
+                                            sizeBytes = maxOf(item.optLong("sizeBytes", 0L), stored?.optLong("sizeBytes", 0L) ?: 0L),
+                                            acceptRanges = if (item.has("acceptRanges") && !item.isNull("acceptRanges")) {
+                                                item.optBoolean("acceptRanges")
+                                            } else if (stored != null && stored.has("acceptRanges") && !stored.isNull("acceptRanges")) {
+                                                stored.optBoolean("acceptRanges")
+                                            } else {
+                                                null
+                                            },
+                                            dataUrl = item.optString("dataUrl").ifBlank { stored?.optString("dataUrl") ?: "" }
                                         )
                                     )
                                 } catch (_: Exception) {
@@ -1886,6 +2061,16 @@ class MainActivity : Activity() {
                 if (vaultStore.hasMatchingCredential(origin, username, password)) return@post
                 pendingSaveCredential = payload
                 emitStateUpdate()
+            }
+        }
+
+        @JavascriptInterface
+        fun reportPageFile(token: String, payloadJson: String) {
+            uiHandler.post {
+                val tab = tabs[tabId] ?: return@post
+                if (tab.pageFileToken != token) return@post
+                val payload = try { JSONObject(payloadJson) } catch (_: Exception) { return@post }
+                upsertTabPageFile(tab, payload, emitIfNew = true)
             }
         }
 

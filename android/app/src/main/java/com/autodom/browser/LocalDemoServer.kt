@@ -261,15 +261,16 @@ class LocalDemoServer {
   <title>AutoDOM — New Tab</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f6f8; color: #14161a; min-height: 100svh; min-height: 100dvh; padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
-    .container { max-width: 720px; margin: 0 auto; }
+    html { height: 100%; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f5f6f8; color: #14161a; min-height: 100vh; min-height: 100dvh; display: flex; flex-direction: column; padding: calc(20px + env(safe-area-inset-top, 0px)) 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
+    .container { width: 100%; max-width: 720px; margin: 0 auto; flex: 1 1 auto; display: flex; flex-direction: column; }
     h1 { font-size: 20px; margin: 0 0 4px; }
     .sub { color: #525866; font-size: 13px; margin: 0 0 20px; }
     .search-form { display: flex; gap: 8px; background: #fff; border: 1px solid #dfe2e8; border-radius: 10px; padding: 6px; margin-bottom: 22px; }
     .search-form input { flex: 1; border: none; outline: none; padding: 8px; font-size: 14px; }
-    .search-form button { border: none; border-radius: 7px; background: #18181b; color: #fff; padding: 0 14px; font-weight: 600; }
+    .search-form button { border: none; border-radius: 7px; background: #18181b; color: #fff; padding: 0 14px; font-weight: 600; min-height: 44px; }
     .lbl { font-size: 11px; font-weight: 600; color: #7b8290; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 8px; }
-    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; align-content: start; }
     .card { background: #fff; border: 1px solid #dfe2e8; border-radius: 10px; padding: 14px; text-decoration: none; color: inherit; display: flex; flex-direction: column; gap: 6px; }
     .card-t { font-weight: 600; font-size: 14px; }
     .card-d { font-size: 12.5px; color: #525866; line-height: 1.4; }

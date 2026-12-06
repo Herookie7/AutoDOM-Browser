@@ -9,4 +9,6 @@ contextBridge.exposeInMainWorld('__autodomNativeBridge', {
     ipcRenderer.invoke('autodom:hud-action', { token, action, payload }),
   loginCapture: (token, payload) =>
     ipcRenderer.invoke('autodom:login-capture', { token, payload }),
+  pageFileDetected: (token, payload) =>
+    ipcRenderer.invoke('autodom:page-file-detected', { token, payload }),
 });

@@ -641,7 +641,7 @@ class AndroidBrowserDataStore(context: Context) {
     }
 
     @Synchronized
-    private fun save() {
+    private fun save(immediate: Boolean = true) {
         val root = JSONObject()
         val bmArr = JSONArray().apply { bookmarks.values.forEach { put(it) } }
         val hArr = JSONArray().apply { history.take(500).forEach { put(it) } }
@@ -655,7 +655,8 @@ class AndroidBrowserDataStore(context: Context) {
             .put("downloads", dArr)
             .put("defaultShields", defaultShields)
             .put("originShields", osObj)
-        prefs.edit().putString("data_json", root.toString()).commit()
+        val ed = prefs.edit().putString("data_json", root.toString())
+        if (immediate) ed.commit() else ed.apply()
     }
 
     @Synchronized
@@ -839,7 +840,7 @@ class AndroidBrowserDataStore(context: Context) {
     }
 
     @Synchronized
-    fun updateDownload(id: String, patch: JSONObject): JSONObject? {
+    fun updateDownload(id: String, patch: JSONObject, persistSync: Boolean = true): JSONObject? {
         val target = downloads.firstOrNull { it.optString("id") == id } ?: return null
         val keys = patch.keys()
         while (keys.hasNext()) {
@@ -847,7 +848,7 @@ class AndroidBrowserDataStore(context: Context) {
             target.put(k, patch.get(k))
         }
         target.put("updatedAt", System.currentTimeMillis())
-        save()
+        save(persistSync)
         return JSONObject(target.toString())
     }
 
@@ -932,10 +933,29 @@ class AndroidBrowserDataStore(context: Context) {
             return false
         }
 
-        fun isStoreCompliantDownloadUrl(rawUrl: String?): Boolean {
+        fun isClientGeneratedUrl(rawUrl: String?): Boolean {
+            val low = rawUrl?.trim()?.lowercase() ?: return false
+            return low.startsWith("blob:") || low.startsWith("data:")
+        }
+
+        fun canonicalizeUrl(rawUrl: String?): String {
+            val raw = rawUrl?.trim() ?: return ""
+            if (raw.isEmpty()) return ""
+            if (isClientGeneratedUrl(raw)) return raw.substringBefore('#')
+            return try {
+                val u = URI(raw)
+                val base = URI(u.scheme?.lowercase(), u.authority?.lowercase(), u.path, u.query, null)
+                base.toString().removeSuffix("?")
+            } catch (_: Exception) {
+                raw.substringBefore('#').removeSuffix("?")
+            }
+        }
+
+        fun isStoreCompliantDownloadUrl(rawUrl: String?, allowClientUrls: Boolean = false): Boolean {
             val uStr = rawUrl?.trim() ?: return false
             val low = uStr.lowercase()
             if (low.startsWith("magnet:") || low.startsWith("bittorrent:")) return false
+            if (allowClientUrls && (low.startsWith("blob:") || low.startsWith("data:"))) return true
             return try {
                 val u = URI(uStr)
                 val scheme = (u.scheme ?: "").lowercase()

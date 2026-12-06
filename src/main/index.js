@@ -26,7 +26,7 @@ const { RecipeStore } = require('../core/recipe-store');
 const { VaultStore } = require('../core/vault-store');
 const { BrowserDataStore } = require('../core/browser-data-store');
 const { shouldBlockRequest, isThirdPartyRequest } = require('../core/content-blocker');
-const { classifyDownloadableResource } = require('../core/download-utils');
+const { canonicalizeDownloadKey, classifyDownloadableResource } = require('../core/download-utils');
 const { DownloadEngine } = require('./download-engine');
 const { startDemoServer } = require('./demo-server');
 
@@ -58,6 +58,8 @@ let browserDataStore = null;
 let downloadEngine = null;
 
 const tabs = new Map();
+const pageFilesByTab = new Map(); // tabId -> Map<canonicalKey, detectedItem>
+const redirectAliasesByTab = new Map(); // tabId -> Map<normUrl, targetKey>
 let tabOrder = [];
 let closedTabs = [];
 const configuredSessions = new Set();
@@ -140,6 +142,7 @@ function getShellState() {
           blockedPopupsCount: activeTab.blockedPopupsCount || 0,
           shieldsEnabled: activeShields.shieldsEnabled !== false,
           isBookmarked,
+          pageFiles: getTabPageFiles(activeTab),
           pageFilesCount: getTabPageFiles(activeTab).length,
         }
       : null,
@@ -286,29 +289,154 @@ function getHeaderCI(headers, name) {
   return '';
 }
 
-function getTabPageFiles(tab) {
-  if (!tab) return [];
-  const merged = new Map();
-  if (Array.isArray(tab.domPageFiles)) {
-    for (const f of tab.domPageFiles) {
-      if (f && f.url) merged.set(f.url, { ...f });
+function getTabPageFilesMap(tabId) {
+  if (!tabId) return null;
+  let m = pageFilesByTab.get(tabId);
+  if (!m) {
+    m = new Map();
+    pageFilesByTab.set(tabId, m);
+  }
+  return m;
+}
+
+function getTabRedirectMap(tabId) {
+  if (!tabId) return null;
+  let m = redirectAliasesByTab.get(tabId);
+  if (!m) {
+    m = new Map();
+    redirectAliasesByTab.set(tabId, m);
+  }
+  return m;
+}
+
+function clearTabPageFiles(tabId) {
+  if (!tabId) return;
+  pageFilesByTab.delete(tabId);
+  redirectAliasesByTab.delete(tabId);
+}
+
+function canonicalPageFileKey(tabId, rawUrl) {
+  const aliases = tabId ? redirectAliasesByTab.get(tabId) : null;
+  return canonicalizeDownloadKey(rawUrl, aliases);
+}
+
+async function resolveSessionCookieString(partitionName, url) {
+  if (!partitionName || !url || !/^https?:/i.test(url)) return '';
+  try {
+    const sess = session.fromPartition(partitionName);
+    const cookies = await sess.cookies.get({ url });
+    return cookies && cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : '';
+  } catch {
+    return '';
+  }
+}
+
+function upsertTabPageFile(tab, item, emitIfNew = false) {
+  if (!tab || !item || !item.url) return null;
+  const store = getTabPageFilesMap(tab.id);
+  const aliases = getTabRedirectMap(tab.id);
+  const rawUrl = String(item.url).trim();
+  const key = item.canonicalKey
+    ? canonicalizeDownloadKey(item.canonicalKey, aliases)
+    : canonicalPageFileKey(tab.id, rawUrl);
+  if (!key) return null;
+
+  const prev = store.get(key);
+  const sizeBytes = Number(item.sizeBytes ?? item.size ?? (prev && (prev.sizeBytes || prev.size))) || 0;
+  const ua = item.userAgent || (prev && prev.userAgent) || (tab.desktopMode ? DESKTOP_UA : MOBILE_UA);
+  const referer = item.referer || (prev && prev.referer) || tab.url || '';
+  const isGeneric = (n) => /^portal[-_]file(?:\.[^.]+)?$/i.test(String(n || '').trim());
+  const incomingName = String(item.filename || '').trim();
+  const prevName = String((prev && prev.filename) || '').trim();
+  const resolvedName =
+    prevName && !isGeneric(prevName) && (!incomingName || isGeneric(incomingName))
+      ? prevName
+      : incomingName || prevName || 'portal-file';
+  const resolvedLabel =
+    prevName && !isGeneric(prevName) && (!incomingName || isGeneric(incomingName))
+      ? (prev && prev.label) || prevName
+      : item.label || resolvedName;
+  const resolvedAcceptRanges =
+    item.acceptRanges !== undefined && item.acceptRanges !== null
+      ? Boolean(item.acceptRanges)
+      : prev && prev.acceptRanges !== undefined && prev.acceptRanges !== null
+      ? Boolean(prev.acceptRanges)
+      : null;
+  const merged = {
+    tabId: tab.id,
+    canonicalKey: key,
+    url: rawUrl,
+    filename: resolvedName,
+    ext: item.ext || (prev && prev.ext) || 'bin',
+    kind: item.kind || (prev && prev.kind) || 'document',
+    mimeType: item.mimeType || (prev && prev.mimeType) || '',
+    sizeBytes,
+    size: sizeBytes,
+    acceptRanges: resolvedAcceptRanges,
+    source: item.source || (prev && prev.source) || 'page',
+    label: resolvedLabel,
+    cookies: item.cookies || item.cookie || (prev && prev.cookies) || '',
+    referer,
+    userAgent: ua,
+    dataUrl: item.dataUrl || (prev && prev.dataUrl) || '',
+  };
+
+  store.set(key, merged);
+  if (!merged.cookies && /^https?:/i.test(merged.url) && !tab.isPrivate) {
+    resolveSessionCookieString(tab.partition, merged.url).then((cookieStr) => {
+      if (cookieStr) {
+        const cur = store.get(key);
+        if (cur && !cur.cookies) cur.cookies = cookieStr;
+      }
+    });
+  }
+  if (!prev && emitIfNew && tab.id === activeTabId) {
+    emitStateUpdate();
+  }
+  return merged;
+}
+
+function getTabPageFiles(tabOrId) {
+  const tabId = typeof tabOrId === 'string' ? tabOrId : tabOrId && tabOrId.id;
+  if (!tabId) return [];
+  const store = pageFilesByTab.get(tabId);
+  return store ? Array.from(store.values()) : [];
+}
+
+async function installPageFileHooksForTab(tab) {
+  if (!tab || tab.view.webContents.isDestroyed()) return;
+  const token = tab.pageFileToken || crypto.randomUUID();
+  tab.pageFileToken = token;
+  const frames = tab.view.webContents.mainFrame.framesInSubtree;
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    if (i > 0) continue; // preload bridge only exposes on main frame; execute hooks cleanly
+    try {
+      await frame.executeJavaScript(`
+        (() => {
+          if (!globalThis.__AutoDomDownloadUtils) { ${DOWNLOAD_UTILS_SOURCE} }
+          if (typeof globalThis.__AutoDomDownloadUtils.installPageFileCaptureHooks === 'function') {
+            globalThis.__AutoDomDownloadUtils.installPageFileCaptureHooks(window, (item) => {
+              if (window.__autodomNativeBridge && typeof window.__autodomNativeBridge.pageFileDetected === 'function') {
+                window.__autodomNativeBridge.pageFileDetected(${JSON.stringify(token)}, item).catch(() => {});
+              }
+            });
+          }
+          return true;
+        })();
+      `);
+    } catch {
+      // ignore mid-navigation
     }
   }
-  if (tab.networkPageFiles instanceof Map) {
-    for (const [u, f] of tab.networkPageFiles.entries()) {
-      const prev = merged.get(u);
-      merged.set(u, prev ? { ...prev, ...f, label: prev.label || f.label } : { ...f });
-    }
-  }
-  return Array.from(merged.values());
 }
 
 async function scanTabPageFiles(tabId) {
   const tab = tabs.get(tabId);
   if (!tab || tab.view.webContents.isDestroyed()) return [];
   try {
+    await installPageFileHooksForTab(tab);
     const frames = tab.view.webContents.mainFrame.framesInSubtree;
-    const combined = [];
     for (const frame of frames) {
       try {
         const list = await frame.executeJavaScript(`
@@ -317,20 +445,19 @@ async function scanTabPageFiles(tabId) {
             return globalThis.__AutoDomDownloadUtils.extractPageFilesFromDocument(document, location.href);
           })();
         `);
-        if (Array.isArray(list)) combined.push(...list);
+        if (Array.isArray(list)) {
+          for (const item of list) {
+            upsertTabPageFile(tab, item, false);
+          }
+        }
       } catch {
         // ignore restricted frame
       }
     }
-    const dedup = new Map();
-    for (const item of combined) {
-      if (item && item.url && !dedup.has(item.url)) dedup.set(item.url, item);
-    }
-    tab.domPageFiles = Array.from(dedup.values());
   } catch {
     // ignore mid-navigation
   }
-  return getTabPageFiles(tab);
+  return getTabPageFiles(tab.id);
 }
 
 async function syncShieldsCosmetic(tab) {
@@ -404,6 +531,29 @@ function configureSession(partitionName) {
     callback({ requestHeaders: details.requestHeaders });
   });
 
+  sess.webRequest.onBeforeRedirect((details) => {
+    const tab = details.webContentsId ? findTabByWebContentsId(details.webContentsId) : null;
+    if (!tab || !details.url || !details.redirectURL) return;
+    const aliases = getTabRedirectMap(tab.id);
+    const store = getTabPageFilesMap(tab.id);
+    const fromKey = canonicalPageFileKey(tab.id, details.url);
+    const toKey = canonicalPageFileKey(tab.id, details.redirectURL);
+    if (fromKey && toKey && fromKey !== toKey) {
+      aliases.set(fromKey, toKey);
+      const oldEntry = store.get(fromKey);
+      if (oldEntry) {
+        store.delete(fromKey);
+        const existingDest = store.get(toKey);
+        store.set(toKey, {
+          ...(existingDest || {}),
+          ...oldEntry,
+          url: details.redirectURL,
+          canonicalKey: toKey,
+        });
+      }
+    }
+  });
+
   sess.webRequest.onHeadersReceived((details, callback) => {
     const tab = details.webContentsId ? findTabByWebContentsId(details.webContentsId) : null;
     const firstParty = tab ? tab.url : details.referrer || '';
@@ -419,23 +569,25 @@ function configureSession(partitionName) {
         mimeType,
         contentDisposition,
       });
-      if (meta.downloadable && tab.networkPageFiles instanceof Map) {
-        const had = tab.networkPageFiles.has(details.url);
-        tab.networkPageFiles.set(details.url, {
-          url: details.url,
-          filename: meta.filename,
-          ext: meta.ext,
-          kind: meta.kind,
-          mimeType: meta.mimeType || mimeType,
-          sizeBytes: contentLength,
-          acceptRanges,
-          source: 'network',
-          label: meta.filename,
-          referer: firstParty,
-        });
-        if (!had && tab.id === activeTabId) {
-          emitStateUpdate();
-        }
+      if (meta.downloadable) {
+        upsertTabPageFile(
+          tab,
+          {
+            url: details.url,
+            filename: meta.filename,
+            ext: meta.ext,
+            kind: meta.kind,
+            mimeType: meta.mimeType || mimeType,
+            sizeBytes: contentLength,
+            size: contentLength,
+            acceptRanges,
+            source: 'network',
+            label: meta.filename,
+            referer: firstParty,
+            userAgent: tab.desktopMode ? DESKTOP_UA : MOBILE_UA,
+          },
+          true
+        );
       }
     }
 
@@ -496,19 +648,49 @@ function configureSession(partitionName) {
       return;
     }
 
-    // Intercept HTTP/HTTPS WebView downloads with Cookie + Referer + UA multi-part engine
+    // Intercept HTTP/HTTPS WebView downloads with Cookie + Referer + UA download engine
     event.preventDefault();
     const wcId = webContents && !webContents.isDestroyed() ? webContents.id : null;
     const tab = (wcId && findTabByWebContentsId(wcId)) || tabs.get(activeTabId) || null;
     const referer = (tab && tab.url) || '';
     const ua = tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA;
+    if (tab) {
+      const meta = classifyDownloadableResource({
+        url,
+        mimeType: item.getMimeType() || '',
+        filenameHint: filename,
+        forceAttachment: true,
+      });
+      upsertTabPageFile(
+        tab,
+        {
+          url,
+          filename: filename || meta.filename || 'download',
+          ext: meta.ext || 'bin',
+          kind: meta.kind || 'attachment',
+          mimeType: item.getMimeType() || meta.mimeType || '',
+          sizeBytes: item.getTotalBytes() || 0,
+          source: 'network',
+          label: filename || meta.filename || 'download',
+          referer,
+          userAgent: ua,
+        },
+        true
+      );
+    }
+    const storedItem = tab
+      ? getTabPageFiles(tab.id).find((f) => canonicalPageFileKey(tab.id, f.url) === canonicalPageFileKey(tab.id, url))
+      : null;
     downloadEngine
       .enqueue({
         url,
         filename,
         mimeType: item.getMimeType() || '',
         referer,
+        cookie: (storedItem && storedItem.cookies) || '',
         userAgent: ua,
+        sizeBytes: (storedItem && storedItem.sizeBytes) || item.getTotalBytes() || 0,
+        acceptRanges: storedItem ? storedItem.acceptRanges : undefined,
         isPrivate: Boolean(tab && tab.isPrivate),
         partition: partitionName,
         containerId: (tab && tab.containerId) || 'default',
@@ -1015,8 +1197,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     containerId,
     blockedCount: 0,
     blockedPopupsCount: 0,
-    networkPageFiles: new Map(),
-    domPageFiles: [],
+    pageFileToken: null,
     xrayVisible: false,
     lastInspection: null,
     activeJobId: null,
@@ -1090,8 +1271,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     tab.lastInspection = null;
     tab.blockedCount = 0;
     tab.blockedPopupsCount = 0;
-    tab.networkPageFiles.clear();
-    tab.domPageFiles = [];
+    clearTabPageFiles(tab.id);
     emitStateUpdate();
   });
 
@@ -1107,10 +1287,10 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
 
   wc.on('dom-ready', () => {
     applyViewportMode(tab);
+    installPageFileHooksForTab(tab);
   });
 
   wc.on('did-finish-load', async () => {
-    tab.isLoading = false;
     tab.url = wc.getURL();
     tab.title = wc.getTitle() || tab.url;
     if (tab.executingJob) {
@@ -1123,6 +1303,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     await syncShieldsCosmetic(tab);
     await scanTabPageFiles(tab.id);
     await syncChromePillForTab(tab);
+    tab.isLoading = false;
     emitStateUpdate();
 
     // Attach login capture & autofill prompt for password forms
@@ -1185,6 +1366,7 @@ function closeTab(tabId) {
   }
   tab.view.webContents.close();
   tabs.delete(tabId);
+  clearTabPageFiles(tabId);
   tabOrder = tabOrder.filter((id) => id !== tabId);
 
   if (tabOrder.length === 0) {
@@ -1478,39 +1660,43 @@ function registerIpcHandlers() {
 
   // Downloads & Page Files
   ipcMain.handle('browser:downloads-list', () => browserDataStore.listDownloads());
-  ipcMain.handle('browser:downloads-start', async (_e, item = {}) => {
-    const tab = tabs.get(activeTabId) || null;
-    const url = String(item.url || '').trim();
-    if (!url || !downloadEngine) throw new Error('Valid URL is required');
-    const ua = tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA;
-    return downloadEngine.enqueue({
-      url,
-      filename: item.filename || '',
-      mimeType: item.mimeType || '',
-      referer: item.referer || (tab && tab.url) || '',
-      userAgent: ua,
+  const enrichDownloadItem = (tab, item) => {
+    const storeMap = tab ? getTabPageFilesMap(tab.id) : null;
+    const rawKey = item.canonicalKey || (tab ? canonicalPageFileKey(tab.id, item.url) : '');
+    const stored = storeMap && rawKey ? storeMap.get(rawKey) : null;
+    const ua = (stored && stored.userAgent) || (tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA);
+    return {
+      url: String(item.url || (stored && stored.url) || '').trim(),
+      filename: item.filename || (stored && stored.filename) || '',
+      mimeType: item.mimeType || (stored && stored.mimeType) || '',
+      referer: item.referer || (stored && stored.referer) || (tab && tab.url) || '',
+      cookie: item.cookies || item.cookie || (stored && stored.cookies) || '',
+      userAgent: item.userAgent || ua,
+      sizeBytes: Number(item.sizeBytes ?? item.size ?? (stored && stored.sizeBytes)) || 0,
+      acceptRanges:
+        item.acceptRanges !== undefined && item.acceptRanges !== null
+          ? item.acceptRanges
+          : (stored && stored.acceptRanges !== undefined ? stored.acceptRanges : null),
+      dataUrl: item.dataUrl || (stored && stored.dataUrl) || '',
       isPrivate: Boolean(tab && tab.isPrivate),
       partition: (tab && tab.partition) || 'persist:autodom-browser',
       containerId: (tab && tab.containerId) || 'default',
-    });
+    };
+  };
+  ipcMain.handle('browser:downloads-start', async (_e, item = {}) => {
+    const tab = tabs.get(activeTabId) || null;
+    const enriched = enrichDownloadItem(tab, item);
+    if (!enriched.url || !downloadEngine) throw new Error('Valid URL is required');
+    return downloadEngine.enqueue(enriched);
   });
   ipcMain.handle('browser:downloads-batch', async (_e, items = []) => {
     const tab = tabs.get(activeTabId) || null;
-    const ua = tab ? (tab.desktopMode ? DESKTOP_UA : MOBILE_UA) : DESKTOP_UA;
     const started = [];
     for (const item of Array.isArray(items) ? items : []) {
       if (!item || !item.url || !downloadEngine) continue;
       try {
-        const rec = await downloadEngine.enqueue({
-          url: String(item.url),
-          filename: item.filename || '',
-          mimeType: item.mimeType || '',
-          referer: item.referer || (tab && tab.url) || '',
-          userAgent: ua,
-          isPrivate: Boolean(tab && tab.isPrivate),
-          partition: (tab && tab.partition) || 'persist:autodom-browser',
-          containerId: (tab && tab.containerId) || 'default',
-        });
+        const enriched = enrichDownloadItem(tab, item);
+        const rec = await downloadEngine.enqueue(enriched);
         started.push(rec);
       } catch {
         // skip disallowed/invalid item
@@ -1917,6 +2103,14 @@ function registerIpcHandlers() {
       passwordSelector: payload.passwordSelector || '',
     };
     emitStateUpdate();
+    return true;
+  });
+
+  ipcMain.handle('autodom:page-file-detected', (_e, { token, payload }) => {
+    const tab = Array.from(tabs.values()).find((t) => t.view.webContents === _e.sender);
+    if (!tab || tab.pageFileToken !== token || !payload || !payload.url) return false;
+    upsertTabPageFile(tab, payload, true);
+    if (tab.id === activeTabId) emitStateUpdate();
     return true;
   });
 

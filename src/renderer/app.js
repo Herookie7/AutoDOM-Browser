@@ -107,6 +107,7 @@
     btnPfScan: document.getElementById('btn-pf-scan'),
     chkPfSelectAll: document.getElementById('chk-pf-select-all'),
     btnPfDownloadSelected: document.getElementById('btn-pf-download-selected'),
+    btnPfDownloadAll: document.getElementById('btn-pf-download-all'),
     pfFilterBtns: Array.from(document.querySelectorAll('[data-pf-filter]')),
     pfList: document.getElementById('pf-list'),
 
@@ -442,8 +443,11 @@ for (const row of autodom.data) {
     if (tabName === 'bookmarks') refreshBookmarks();
     else if (tabName === 'history') refreshHistory();
     else if (tabName === 'downloads') refreshDownloads();
-    else if (tabName === 'page-files') refreshPageFiles(true);
-    else if (tabName === 'shields') refreshShields();
+    else if (tabName === 'page-files') {
+      resetPageFilesFilter();
+      renderPageFilesList();
+      refreshPageFiles(true);
+    } else if (tabName === 'shields') refreshShields();
     else if (tabName === 'tabs' && shellState) renderTabs(shellState);
   }
 
@@ -666,8 +670,36 @@ for (const row of autodom.data) {
   }
 
   let activePfFilter = 'all';
-  let cachedPageFiles = [];
+  const pageFilesByTabState = new Map(); // tabId -> array of unified detected files
+  let cachedPageFilesTabId = null;
   const selectedPageFileUrls = new Set();
+
+  function getActivePageFilesTabId() {
+    return (shellState && shellState.activeTab && shellState.activeTab.id) || cachedPageFilesTabId || '__default__';
+  }
+
+  function getActivePageFiles() {
+    const tid = getActivePageFilesTabId();
+    return pageFilesByTabState.get(tid) || [];
+  }
+
+  function setActivePageFiles(tabId, rows) {
+    const tid = tabId || getActivePageFilesTabId();
+    const clean = Array.isArray(rows) ? rows : [];
+    pageFilesByTabState.set(tid, clean);
+    return clean;
+  }
+
+  function resetPageFilesFilter() {
+    activePfFilter = 'all';
+    for (const b of els.pfFilterBtns) {
+      b.classList.toggle('active', (b.dataset.pfFilter || 'all') === 'all');
+    }
+  }
+
+  function pageFileKey(f) {
+    return (f && (f.canonicalKey || f.url)) || '';
+  }
 
   function updatePageFilesBadges(count) {
     const n = Number(count) || 0;
@@ -680,7 +712,7 @@ for (const row of autodom.data) {
 
   function filterPageFileItems(rows) {
     return (rows || []).filter((f) => {
-      if (activePfFilter === 'docs') return ['document', 'spreadsheet', 'archive', 'attachment'].includes(f.kind);
+      if (activePfFilter === 'docs') return !['image', 'video'].includes(f.kind);
       if (activePfFilter === 'media') return ['image', 'video'].includes(f.kind);
       return true;
     });
@@ -688,18 +720,31 @@ for (const row of autodom.data) {
 
   function renderPageFilesList() {
     if (!els.pfList) return;
-    const filtered = filterPageFileItems(cachedPageFiles);
+    const allFiles = getActivePageFiles();
+    updatePageFilesBadges(allFiles.length);
+    const filtered = filterPageFileItems(allFiles);
     if (els.btnPfDownloadSelected) {
-      const checkedCount = filtered.filter((f) => selectedPageFileUrls.has(f.url)).length;
-      els.btnPfDownloadSelected.textContent = checkedCount > 0
-        ? `Download Selected (${checkedCount})`
-        : filtered.length > 0
-        ? `Download All (${filtered.length})`
-        : 'Download Selected';
-      els.btnPfDownloadSelected.disabled = filtered.length === 0;
+      const checkedCount = filtered.filter((f) => selectedPageFileUrls.has(pageFileKey(f))).length;
+      els.btnPfDownloadSelected.textContent = checkedCount > 0 ? `Download Selected (${checkedCount})` : 'Download Selected';
+      els.btnPfDownloadSelected.disabled = checkedCount === 0;
+    }
+    if (els.btnPfDownloadAll) {
+      els.btnPfDownloadAll.textContent = allFiles.length > 0 ? `Download All (${allFiles.length})` : 'Download All';
+      els.btnPfDownloadAll.disabled = allFiles.length === 0;
     }
 
     if (!filtered.length) {
+      if (allFiles.length > 0 && activePfFilter !== 'all') {
+        els.pfList.innerHTML = `<div class="empty-state">No files match the "${escapeHtml(activePfFilter)}" filter (${allFiles.length} detected in total). <button id="btn-pf-show-all" class="btn btn-xs btn-secondary" type="button" style="margin-left:6px;">Show All</button></div>`;
+        const showBtn = document.getElementById('btn-pf-show-all');
+        if (showBtn) {
+          showBtn.addEventListener('click', () => {
+            resetPageFilesFilter();
+            renderPageFilesList();
+          });
+        }
+        return;
+      }
       els.pfList.innerHTML = '<div class="empty-state">No downloadable files or media detected on this page yet. Tap Rescan after content loads.</div>';
       return;
     }
@@ -708,8 +753,10 @@ for (const row of autodom.data) {
     for (const f of filtered) {
       const card = document.createElement('div');
       card.className = 'item-card';
-      const checked = selectedPageFileUrls.has(f.url);
-      const sizeStr = f.sizeBytes ? fmtBytes(f.sizeBytes) : '';
+      const itemKey = pageFileKey(f);
+      const checked = selectedPageFileUrls.has(itemKey);
+      const sizeBytes = Number(f.sizeBytes ?? f.size) || 0;
+      const sizeStr = sizeBytes ? fmtBytes(sizeBytes) : '';
       card.innerHTML = `
         <div class="item-top">
           <div class="pf-item-head">
@@ -727,8 +774,8 @@ for (const row of autodom.data) {
         </div>
       `;
       card.querySelector('.pf-item-chk').addEventListener('change', (ev) => {
-        if (ev.target.checked) selectedPageFileUrls.add(f.url);
-        else selectedPageFileUrls.delete(f.url);
+        if (ev.target.checked) selectedPageFileUrls.add(itemKey);
+        else selectedPageFileUrls.delete(itemKey);
         renderPageFilesList();
       });
       card.querySelector('.pf-one-dl-btn').addEventListener('click', async () => {
@@ -741,11 +788,19 @@ for (const row of autodom.data) {
   }
 
   async function refreshPageFiles(triggerScan = false) {
+    const tabIdAtStart = getActivePageFilesTabId();
     const fn = triggerScan ? api.scanPageFiles : api.listPageFiles;
-    if (!fn) return;
-    const rows = await fn();
-    cachedPageFiles = Array.isArray(rows) ? rows : [];
-    updatePageFilesBadges(cachedPageFiles.length);
+    if (!fn) {
+      renderPageFilesList();
+      return;
+    }
+    try {
+      const rows = await fn();
+      if (getActivePageFilesTabId() !== tabIdAtStart) return;
+      setActivePageFiles(tabIdAtStart, rows);
+    } catch {
+      // keep existing tab snapshot if scan throws mid-navigation
+    }
     renderPageFilesList();
   }
 
@@ -1260,7 +1315,18 @@ for (const row of autodom.data) {
         'hidden',
         !(state.activeTab.siteCredentialsCount > 0 || state.pendingSaveCredential)
       );
-      updatePageFilesBadges(state.activeTab.pageFilesCount || 0);
+      if (cachedPageFilesTabId !== state.activeTab.id) {
+        selectedPageFileUrls.clear();
+        if (els.chkPfSelectAll) els.chkPfSelectAll.checked = false;
+        resetPageFilesFilter();
+      }
+      cachedPageFilesTabId = state.activeTab.id;
+      if (Array.isArray(state.activeTab.pageFiles)) {
+        const list = setActivePageFiles(state.activeTab.id, state.activeTab.pageFiles);
+        updatePageFilesBadges(list.length);
+      } else {
+        updatePageFilesBadges(state.activeTab.pageFilesCount || 0);
+      }
       renderInspection(state.activeTab.lastInspection, state.activeTab.xrayVisible);
     }
 
@@ -1283,7 +1349,13 @@ for (const row of autodom.data) {
       if (activeHubTab === 'shields') refreshShields();
       else if (activeHubTab === 'bookmarks') refreshBookmarks();
       else if (activeHubTab === 'history') refreshHistory();
-      else if (activeHubTab === 'page-files') refreshPageFiles(false);
+      else if (activeHubTab === 'page-files') {
+        if (Array.isArray(state.activeTab?.pageFiles)) {
+          renderPageFilesList();
+        } else {
+          refreshPageFiles(false);
+        }
+      }
     }
   }
 
@@ -1648,9 +1720,9 @@ for (const row of autodom.data) {
   els.btnDesktopMode.addEventListener('click', () => applyViewportChoice(true));
 
   els.btnPasswords.addEventListener('click', async () => {
-    if (!shellState?.drawerOpen) {
+    if (!shellState?.drawerOpen || (window.innerWidth < 768 && currentSheetSnap !== 'full')) {
       if (window.innerWidth < 768) {
-        await setDrawerSnap('half', true);
+        await setDrawerSnap('full', true);
       } else {
         await api.setDrawerOpen(true);
       }
@@ -2039,26 +2111,35 @@ for (const row of autodom.data) {
   }
   if (els.chkPfSelectAll) {
     els.chkPfSelectAll.addEventListener('change', (e) => {
-      const filtered = filterPageFileItems(cachedPageFiles);
+      const filtered = filterPageFileItems(getActivePageFiles());
       if (e.target.checked) {
-        filtered.forEach((f) => selectedPageFileUrls.add(f.url));
+        filtered.forEach((f) => selectedPageFileUrls.add(pageFileKey(f)));
       } else {
-        filtered.forEach((f) => selectedPageFileUrls.delete(f.url));
+        filtered.forEach((f) => selectedPageFileUrls.delete(pageFileKey(f)));
       }
       renderPageFilesList();
     });
   }
+  const queueBatchPageFiles = async (targets) => {
+    if (!api.startBatchDownload || !targets || !targets.length) return;
+    await api.startBatchDownload(targets);
+    selectedPageFileUrls.clear();
+    if (els.chkPfSelectAll) els.chkPfSelectAll.checked = false;
+    openHub('downloads');
+  };
   if (els.btnPfDownloadSelected) {
     els.btnPfDownloadSelected.addEventListener('click', async () => {
-      if (!api.startBatchDownload) return;
-      const filtered = filterPageFileItems(cachedPageFiles);
-      const checked = filtered.filter((f) => selectedPageFileUrls.has(f.url));
-      const targets = checked.length > 0 ? checked : filtered;
-      if (!targets.length) return;
-      await api.startBatchDownload(targets);
-      selectedPageFileUrls.clear();
-      if (els.chkPfSelectAll) els.chkPfSelectAll.checked = false;
-      openHub('downloads');
+      const filtered = filterPageFileItems(getActivePageFiles());
+      const checked = filtered.filter((f) => selectedPageFileUrls.has(pageFileKey(f)));
+      if (!checked.length) return;
+      await queueBatchPageFiles(checked);
+    });
+  }
+  if (els.btnPfDownloadAll) {
+    els.btnPfDownloadAll.addEventListener('click', async () => {
+      const filtered = filterPageFileItems(getActivePageFiles());
+      const targets = filtered.length > 0 ? filtered : getActivePageFiles();
+      await queueBatchPageFiles(targets);
     });
   }
 

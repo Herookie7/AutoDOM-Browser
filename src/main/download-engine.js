@@ -7,6 +7,9 @@ const https = require('https');
 const {
   classifyDownloadableResource,
   computeChunkRanges,
+  computeSmartChunkRanges,
+  DEFAULT_MULTIPART_THRESHOLD_BYTES,
+  isClientGeneratedUrl,
   isStoreCompliantDownloadUrl,
   sanitizeFilename,
 } = require('../core/download-utils');
@@ -15,12 +18,19 @@ class DownloadEngine {
   constructor(options = {}) {
     this.store = options.browserDataStore;
     this.downloadsDir = options.downloadsDir || process.cwd();
-    this.maxParts = Math.max(1, Math.min(8, Number(options.maxParts) || 8));
-    this.minChunkSize = Math.max(1024, Number(options.minChunkSize) || 16 * 1024);
+    this.multiPartThresholdBytes =
+      options.multiPartThresholdBytes !== undefined
+        ? Math.max(0, Number(options.multiPartThresholdBytes) || 0)
+        : DEFAULT_MULTIPART_THRESHOLD_BYTES;
+    this.maxParts = Math.max(1, Math.min(8, Number(options.maxParts) || 6));
+    this.minChunkSize = Math.max(1024, Number(options.minChunkSize) || 64 * 1024);
+    this.maxConcurrentDownloads = Math.max(1, Number(options.maxConcurrentDownloads) || 3);
     this.getRequestHeaders = options.getRequestHeaders || (async () => ({}));
     this.onUpdated = options.onUpdated || (() => {});
     this.onToast = options.onToast || (() => {});
     this.activeRuns = new Map();
+    this.pendingQueue = [];
+    this.runningCount = 0;
 
     if (this.store && typeof this.store.normalizeInterruptedDownloadsOnBoot === 'function') {
       this.store.normalizeInterruptedDownloadsOnBoot();
@@ -124,8 +134,41 @@ class DownloadEngine {
     });
   }
 
+  decodeDataUrlBuffer(rawDataUrl) {
+    const str = String(rawDataUrl || '');
+    const commaIdx = str.indexOf(',');
+    if (commaIdx < 0) throw new Error('Invalid data URL payload');
+    const meta = str.slice(0, commaIdx);
+    const body = str.slice(commaIdx + 1);
+    if (/;base64/i.test(meta)) {
+      return Buffer.from(body, 'base64');
+    }
+    try {
+      return Buffer.from(decodeURIComponent(body), 'utf8');
+    } catch {
+      return Buffer.from(body, 'utf8');
+    }
+  }
+
   async probeResource(url, reqOpts, signal) {
-    let headers = await this.resolveHeaders(url, reqOpts);
+    const knownSize = Number(reqOpts.knownSizeBytes) || 0;
+    if (
+      reqOpts.skipProbe ||
+      reqOpts.knownAcceptRanges === false ||
+      (knownSize > 0 && knownSize <= this.multiPartThresholdBytes)
+    ) {
+      return {
+        finalUrl: url,
+        status: 0,
+        totalBytes: knownSize,
+        acceptRanges: Boolean(reqOpts.knownAcceptRanges),
+        mimeType: '',
+        contentDisposition: '',
+        skippedProbe: true,
+      };
+    }
+
+    const headers = await this.resolveHeaders(url, reqOpts);
     try {
       const { res, finalUrl } = await this.requestOnce(url, { method: 'HEAD', headers, signal });
       const status = res.statusCode || 0;
@@ -140,49 +183,45 @@ class DownloadEngine {
           acceptRanges,
           mimeType: String(res.headers['content-type'] || '').split(';')[0].trim(),
           contentDisposition: String(res.headers['content-disposition'] || ''),
+          skippedProbe: false,
         };
       }
     } catch (err) {
       if (err && err.message === 'ABORTED') throw err;
     }
 
-    // Fallback probe using single-byte GET Range
-    headers = await this.resolveHeaders(url, reqOpts);
-    const { res, finalUrl } = await this.requestOnce(url, {
-      method: 'GET',
-      headers: { ...headers, Range: 'bytes=0-0' },
-      signal,
-    });
-    const status = res.statusCode || 0;
-    const contentRange = String(res.headers['content-range'] || '');
-    const acceptHeader = String(res.headers['accept-ranges'] || '');
-    const mimeType = String(res.headers['content-type'] || '').split(';')[0].trim();
-    const contentDisposition = String(res.headers['content-disposition'] || '');
-    let totalBytes = Number(res.headers['content-length'] || 0) || 0;
-    let acceptRanges = false;
-
-    if (status === 206) {
-      acceptRanges = true;
-      const match = contentRange.match(/\/(\d+)\s*$/);
-      if (match) totalBytes = Number(match[1]) || totalBytes;
-    } else if (/bytes/i.test(acceptHeader) && totalBytes > 0) {
-      acceptRanges = true;
-    }
-
-    res.destroy();
-
-    if (status >= 400) {
-      throw new Error(`HTTP ${status}`);
-    }
-
+    // Dynamic portals often reject HEAD (405/403) or consume tokens; fall back immediately
+    // to a single persistent GET connection rather than issuing a Range 0-0 probe.
     return {
-      finalUrl,
-      status,
-      totalBytes,
-      acceptRanges,
-      mimeType,
-      contentDisposition,
+      finalUrl: url,
+      status: 0,
+      totalBytes: 0,
+      acceptRanges: false,
+      mimeType: '',
+      contentDisposition: '',
+      skippedProbe: true,
     };
+  }
+
+  _enqueueTask(task) {
+    this.pendingQueue.push(task);
+    this._drainQueue();
+  }
+
+  _drainQueue() {
+    while (this.runningCount < this.maxConcurrentDownloads && this.pendingQueue.length > 0) {
+      const next = this.pendingQueue.shift();
+      const rec = this.store.getDownload(next.id);
+      if (!rec || rec.state === 'paused' || rec.state === 'completed') continue;
+      this.runningCount += 1;
+      Promise.resolve()
+        .then(() => next.run())
+        .catch(() => {})
+        .finally(() => {
+          this.runningCount = Math.max(0, this.runningCount - 1);
+          this._drainQueue();
+        });
+    }
   }
 
   async enqueue({
@@ -193,33 +232,39 @@ class DownloadEngine {
     cookie = '',
     userAgent = '',
     extraHeaders = {},
+    sizeBytes = 0,
+    acceptRanges = undefined,
+    dataUrl = '',
     isPrivate = false,
     partition = '',
     containerId = 'default',
   } = {}) {
-    if (!isStoreCompliantDownloadUrl(url)) {
+    const rawUrl = String(url || '').trim();
+    const isClient = isClientGeneratedUrl(rawUrl) || Boolean(dataUrl);
+    if (!isClient && !isStoreCompliantDownloadUrl(rawUrl)) {
       throw new Error('URL rejected by store compliance or scheme filter');
     }
 
     const classified = classifyDownloadableResource({
-      url,
+      url: rawUrl,
       mimeType,
       filenameHint: filename,
       forceAttachment: true,
+      allowClientUrls: isClient,
     });
     const initialName = filename || classified.filename || 'download';
     const savePath = this.allocateUniquePath(initialName);
 
     const record = this.store.addDownload({
       filename: path.basename(savePath),
-      url,
+      url: rawUrl,
       referer,
       mimeType: mimeType || classified.mimeType || '',
-      totalBytes: 0,
+      totalBytes: Number(sizeBytes) || 0,
       receivedBytes: 0,
       savePath,
-      state: 'in_progress',
-      acceptRanges: false,
+      state: 'queued',
+      acceptRanges: Boolean(acceptRanges),
       partsCount: 1,
       parts: [],
       speedBps: 0,
@@ -231,12 +276,28 @@ class DownloadEngine {
     this.onToast({ message: `Starting ${record.filename}` });
     this.emitUpdate();
 
-    // Start async without unhandled rejection
-    this._startWorker(record.id, { referer, cookie, userAgent, extraHeaders, isPrivate, partition, containerId }).catch(() => {});
+    const reqOpts = {
+      referer,
+      cookie,
+      userAgent,
+      extraHeaders,
+      knownSizeBytes: Number(sizeBytes) || 0,
+      knownAcceptRanges: acceptRanges,
+      dataUrl: dataUrl || (rawUrl.startsWith('data:') ? rawUrl : ''),
+      isPrivate,
+      partition,
+      containerId,
+    };
+
+    this._enqueueTask({
+      id: record.id,
+      run: () => this._startWorker(record.id, reqOpts),
+    });
     return record;
   }
 
   async pause(id) {
+    this.pendingQueue = this.pendingQueue.filter((t) => t.id !== id);
     const run = this.activeRuns.get(id);
     if (run) {
       run.paused = true;
@@ -254,25 +315,29 @@ class DownloadEngine {
     const rec = this.store.getDownload(id);
     if (!rec) return null;
     if (rec.state === 'completed') return rec;
-    if (this.activeRuns.has(id)) return rec;
+    if (this.activeRuns.has(id) || this.pendingQueue.some((t) => t.id === id)) return rec;
 
     this.store.updateDownload(id, {
-      state: 'in_progress',
+      state: 'queued',
       error: '',
       speedBps: 0,
     });
     this.emitUpdate();
 
-    this._startWorker(id, {
-      referer: overrides.referer || rec.referer,
-      cookie: overrides.cookie || '',
-      userAgent: overrides.userAgent || '',
-      extraHeaders: overrides.extraHeaders || {},
-      isPrivate: Boolean(rec.isPrivate),
-      partition: overrides.partition || '',
-      containerId: rec.containerId || 'default',
-      isResume: true,
-    }).catch(() => {});
+    this._enqueueTask({
+      id,
+      run: () =>
+        this._startWorker(id, {
+          referer: overrides.referer || rec.referer,
+          cookie: overrides.cookie || '',
+          userAgent: overrides.userAgent || '',
+          extraHeaders: overrides.extraHeaders || {},
+          isPrivate: Boolean(rec.isPrivate),
+          partition: overrides.partition || '',
+          containerId: rec.containerId || 'default',
+          isResume: true,
+        }),
+    });
     return this.store.getDownload(id);
   }
 
@@ -281,6 +346,7 @@ class DownloadEngine {
   }
 
   async cancel(id) {
+    this.pendingQueue = this.pendingQueue.filter((t) => t.id !== id);
     const run = this.activeRuns.get(id);
     if (run) {
       run.cancelled = true;
@@ -304,7 +370,7 @@ class DownloadEngine {
 
   async _startWorker(id, reqOpts) {
     const rec = this.store.getDownload(id);
-    if (!rec) return;
+    if (!rec || rec.state === 'paused') return;
 
     const controller = new AbortController();
     const runState = {
@@ -321,15 +387,37 @@ class DownloadEngine {
 
     let fileHandle = null;
     try {
+      // Handle client-generated data:/blob: payloads directly without HTTP round-trips
+      const clientPayloadUrl = reqOpts.dataUrl || (String(rec.url || '').startsWith('data:') ? rec.url : '');
+      if (isClientGeneratedUrl(rec.url) && !clientPayloadUrl) {
+        throw new Error('Blob download expired or unreadable before save');
+      }
+      if (clientPayloadUrl) {
+        this.ensureDownloadsDir();
+        const buf = this.decodeDataUrlBuffer(clientPayloadUrl);
+        await fs.promises.writeFile(rec.savePath, buf);
+        this.store.updateDownload(id, {
+          receivedBytes: buf.length,
+          totalBytes: buf.length,
+          acceptRanges: false,
+          partsCount: 1,
+          parts: [{ index: 0, start: 0, end: Math.max(0, buf.length - 1), downloaded: buf.length, done: true }],
+          speedBps: 0,
+          state: 'completed',
+          error: '',
+        });
+        this.emitUpdate();
+        this.onToast({ message: `Downloaded ${path.basename(rec.savePath)}` });
+        return;
+      }
+
       const probe = await this.probeResource(rec.url, reqOpts, controller.signal);
       if (runState.paused || runState.cancelled) return;
 
       const effectiveUrl = probe.finalUrl || rec.url;
       let finalSavePath = rec.savePath;
       let parts = Array.isArray(rec.parts) ? rec.parts.map((p) => ({ ...p })) : [];
-      const partPath = `${finalSavePath}.part`;
 
-      // Update filename if server sent Content-Disposition on initial fetch
       if (!reqOpts.isResume && probe.contentDisposition) {
         const dispMeta = classifyDownloadableResource({
           url: effectiveUrl,
@@ -341,25 +429,48 @@ class DownloadEngine {
           finalSavePath = this.allocateUniquePath(dispMeta.filename);
         }
       }
-      const activePartPath = `${finalSavePath}.part`;
 
       const canMultiPart =
         probe.acceptRanges &&
-        probe.totalBytes >= this.minChunkSize * 2;
+        probe.totalBytes > this.multiPartThresholdBytes;
 
       const resumingMultiPart =
         reqOpts.isResume &&
         canMultiPart &&
-        parts.length > 0 &&
-        fs.existsSync(activePartPath) &&
+        parts.length > 1 &&
+        fs.existsSync(`${finalSavePath}.part`) &&
         rec.totalBytes === probe.totalBytes;
 
       if (!resumingMultiPart) {
-        parts = canMultiPart
-          ? computeChunkRanges(probe.totalBytes, this.maxParts, this.minChunkSize)
-          : [{ index: 0, start: 0, end: probe.totalBytes > 0 ? probe.totalBytes - 1 : -1, downloaded: 0, done: false }];
+        if (canMultiPart) {
+          parts =
+            this.multiPartThresholdBytes > 0
+              ? computeSmartChunkRanges(probe.totalBytes, true, {
+                  thresholdBytes: this.multiPartThresholdBytes,
+                  minParts: Math.min(4, this.maxParts),
+                  maxParts: Math.min(6, this.maxParts),
+                }).parts
+              : computeChunkRanges(probe.totalBytes, this.maxParts, this.minChunkSize);
+        } else {
+          const singlePartPath = `${finalSavePath}.part`;
+          const canResumeSingle =
+            reqOpts.isResume &&
+            rec.acceptRanges &&
+            rec.receivedBytes > 0 &&
+            fs.existsSync(singlePartPath);
+          parts = [
+            {
+              index: 0,
+              start: 0,
+              end: probe.totalBytes > 0 ? probe.totalBytes - 1 : -1,
+              downloaded: canResumeSingle ? Number(rec.receivedBytes) || 0 : 0,
+              done: false,
+            },
+          ];
+        }
       }
 
+      let activePartPath = `${finalSavePath}.part`;
       const initialReceived = parts.reduce((sum, p) => sum + (Number(p.downloaded) || 0), 0);
       runState.lastWindowBytes = initialReceived;
 
@@ -369,7 +480,7 @@ class DownloadEngine {
         mimeType: probe.mimeType || rec.mimeType,
         totalBytes: probe.totalBytes,
         receivedBytes: initialReceived,
-        acceptRanges: canMultiPart,
+        acceptRanges: canMultiPart || probe.acceptRanges,
         partsCount: parts.length,
         parts,
         state: 'in_progress',
@@ -377,11 +488,11 @@ class DownloadEngine {
       this.emitUpdate();
 
       this.ensureDownloadsDir();
-      if (resumingMultiPart) {
+      if (resumingMultiPart || (reqOpts.isResume && initialReceived > 0 && fs.existsSync(activePartPath))) {
         fileHandle = await fs.promises.open(activePartPath, 'r+');
       } else {
         fileHandle = await fs.promises.open(activePartPath, 'w+');
-        if (probe.totalBytes > 0) {
+        if (probe.totalBytes > 0 && canMultiPart) {
           await fileHandle.truncate(probe.totalBytes);
         }
       }
@@ -412,11 +523,11 @@ class DownloadEngine {
           return;
         }
         const headers = await this.resolveHeaders(effectiveUrl, reqOpts);
-        if (canMultiPart || (part.end >= 0 && offset > 0)) {
+        if (canMultiPart || (part.index === 0 && offset > 0)) {
           headers.Range = `bytes=${offset}-${part.end >= 0 ? part.end : ''}`;
         }
 
-        const { res } = await this.requestOnce(effectiveUrl, {
+        const { res, finalUrl: resolvedGetUrl } = await this.requestOnce(effectiveUrl, {
           method: 'GET',
           headers,
           signal: controller.signal,
@@ -432,6 +543,40 @@ class DownloadEngine {
             throw new Error('Range request rejected (200 OK instead of 206)');
           }
           part.downloaded = 0;
+          await fileHandle.truncate(0);
+        }
+
+        // Capture real response headers when single-GET skipped HEAD
+        if (!canMultiPart && part.index === 0) {
+          const respLen = Number(res.headers['content-length'] || 0) || 0;
+          const respMime = String(res.headers['content-type'] || '').split(';')[0].trim();
+          const respDisp = String(res.headers['content-disposition'] || '');
+          const respAcceptRanges = /bytes/i.test(String(res.headers['accept-ranges'] || ''));
+          const patch = {};
+          if (respLen > 0 && probe.totalBytes <= 0) {
+            probe.totalBytes = status === 206 ? respLen + offset : respLen;
+            part.end = probe.totalBytes - 1;
+            patch.totalBytes = probe.totalBytes;
+          }
+          if (respMime) patch.mimeType = respMime;
+          if (respAcceptRanges) patch.acceptRanges = true;
+          if (!reqOpts.isResume && respDisp) {
+            const dispMeta = classifyDownloadableResource({
+              url: resolvedGetUrl || effectiveUrl,
+              mimeType: respMime || probe.mimeType,
+              contentDisposition: respDisp,
+              forceAttachment: true,
+            });
+            if (dispMeta.filename && dispMeta.filename !== path.basename(finalSavePath)) {
+              const nextSavePath = this.allocateUniquePath(dispMeta.filename);
+              patch.filename = path.basename(nextSavePath);
+              finalSavePath = nextSavePath;
+            }
+          }
+          if (Object.keys(patch).length > 0) {
+            this.store.updateDownload(id, patch);
+            this.emitUpdate();
+          }
         }
 
         let writePos = part.start + part.downloaded;
@@ -470,7 +615,6 @@ class DownloadEngine {
       await fileHandle.close();
       fileHandle = null;
 
-      // Move completed .part file to final target path
       if (fs.existsSync(activePartPath)) {
         fs.renameSync(activePartPath, finalSavePath);
       }
@@ -478,6 +622,8 @@ class DownloadEngine {
       const finalReceived = parts.reduce((sum, p) => sum + (Number(p.downloaded) || 0), 0);
       const finalTotal = probe.totalBytes > 0 ? probe.totalBytes : finalReceived;
       this.store.updateDownload(id, {
+        savePath: finalSavePath,
+        filename: path.basename(finalSavePath),
         receivedBytes: finalTotal,
         totalBytes: finalTotal,
         parts,
