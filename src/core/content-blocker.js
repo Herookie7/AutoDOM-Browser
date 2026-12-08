@@ -161,11 +161,34 @@
     return false;
   }
 
+  function normalizeBlockedRequestKey(requestUrl) {
+    const u = parseUrlSafe(requestUrl);
+    if (!u) return String(requestUrl || '').trim().toLowerCase().slice(0, 240);
+    const host = String(u.hostname || '').toLowerCase();
+    const cleanPath = String(u.pathname || '/').replace(/\/+$/, '') || '/';
+    return `${host}${cleanPath}`;
+  }
+
+  function recordBlockedRequestForTab(tabState, requestUrl, maxKeys = 500) {
+    if (!tabState || !requestUrl) return false;
+    if (!(tabState.blockedTrackerKeys instanceof Set)) {
+      tabState.blockedTrackerKeys = new Set();
+    }
+    const key = normalizeBlockedRequestKey(requestUrl);
+    if (!key || tabState.blockedTrackerKeys.has(key)) return false;
+    if (tabState.blockedTrackerKeys.size >= maxKeys) return false;
+    tabState.blockedTrackerKeys.add(key);
+    tabState.blockedCount = (Number(tabState.blockedCount) || 0) + 1;
+    return true;
+  }
+
   return {
     AD_TRACKER_HOSTS,
     hostMatchesSet,
     isThirdPartyRequest,
     shouldBlockRequest,
     isAdOrTrackerElement,
+    normalizeBlockedRequestKey,
+    recordBlockedRequestForTab,
   };
 });

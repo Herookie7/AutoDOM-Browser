@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const http = require('http');
 const path = require('path');
 
 async function waitFor(predicate, timeoutMs = 10000, stepMs = 80, label = 'condition') {
@@ -1486,6 +1487,268 @@ async function runElectronSelfTest(ctx) {
   );
   assert.equal(getTabById(uxTab.id).activeJobId, guardedJob.id);
   assert.deepEqual(jobStore.getJob(guardedJob.id).completedKeys, ['CS101']);
+
+  console.log('[E2E] 16. Verifying Shield deduplication, Page/Download thumbnails, Bookmark groups, intent:// fallback & HTML5 fullscreen...');
+  const MINI_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64'
+  );
+  let s16Base = '';
+  const stage16Server = http.createServer((req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    if (pathname === '/gallery.png' || pathname === '/thumb.png') {
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Content-Length': String(MINI_PNG.length),
+      });
+      res.end(MINI_PNG);
+      return;
+    }
+    if (pathname === '/clip.mp4') {
+      const stubMp4 = Buffer.from('00000018667479706d703432', 'hex');
+      res.writeHead(200, {
+        'Content-Type': 'video/mp4',
+        'Content-Length': String(stubMp4.length),
+      });
+      res.end(stubMp4);
+      return;
+    }
+    if (pathname === '/intent-landed') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end('<!DOCTYPE html><html><head><title>Intent Landed</title></head><body><h1>Fallback Reached</h1></body></html>');
+      return;
+    }
+    if (pathname === '/video-fs') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!DOCTYPE html><html><head><title>Video FS</title></head><body>
+        <video id="fs-vid" style="max-width:100%" poster="/thumb.png" src="/clip.mp4"></video>
+        <button id="go-fs" onclick="document.getElementById('fs-vid').requestFullscreen()">FS</button>
+      </body></html>`);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    const intentHref = `intent://watch?v=99#Intent;scheme=https;package=com.missing.app;S.browser_fallback_url=${encodeURIComponent(`${s16Base}/intent-landed`)};end`;
+    res.end(`<!DOCTYPE html><html><head><title>Media &amp; Shields</title></head><body>
+      <img src="/gallery.png" width="120" height="80" alt="Gallery Image" />
+      <video src="/clip.mp4" poster="/thumb.png" width="160" height="90"></video>
+      <a id="intent-fb-link" href="${intentHref}">Open App</a>
+      <script src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?cb=1"></script>
+      <script src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?cb=2"></script>
+      <img src="https://www.google-analytics.com/collect?t=1" width="1" height="1" />
+      <img src="https://www.google-analytics.com/collect?t=2" width="1" height="1" />
+    </body></html>`);
+  });
+
+  await new Promise((r) => stage16Server.listen(0, '127.0.0.1', r));
+  s16Base = `http://127.0.0.1:${stage16Server.address().port}`;
+  try {
+    const s16Tab = createTab(`${s16Base}/media-and-trackers`, true);
+    await waitFor(() => !s16Tab.isLoading && getActiveTab().id === s16Tab.id, 10000, 60, 'stage16 media page loaded');
+
+    // Trigger duplicate blocked telemetry hits with varying query params (Shorts polling scenario)
+    await s16Tab.view.webContents.executeJavaScript(`
+      fetch('https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?cb=999').catch(() => {});
+      fetch('https://www.google-analytics.com/collect?t=999').catch(() => {});
+    `);
+    await new Promise((r) => setTimeout(r, 200));
+
+    assert.equal(getTabById(s16Tab.id).blockedCount, 2, 'Duplicate blocked tracker hits must deduplicate to 2 unique paths');
+    const shieldBadgeText = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const b = document.getElementById('shields-count-badge');
+            return b && !b.classList.contains('hidden') ? b.textContent.trim() : null;
+          })()
+        `),
+      4000,
+      50,
+      'Shield count badge shows 2'
+    );
+    assert.equal(shieldBadgeText, '2');
+
+    // Open Page Files & verify image/video thumbnails load cleanly
+    await mainWindow.webContents.executeJavaScript(`
+      document.getElementById('btn-browser-menu').click();
+      document.getElementById('btn-menu-page-files').click();
+    `);
+    const pfThumbs = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const imgs = Array.from(document.querySelectorAll('#pf-list img.media-thumb-img'));
+            const loaded = imgs.filter((im) => !im.classList.contains('hidden') && im.complete && im.naturalWidth > 0);
+            const hasPlay = Boolean(document.querySelector('#pf-list .media-thumb-play'));
+            return loaded.length >= 2 && hasPlay ? { count: loaded.length, hasPlay } : null;
+          })()
+        `),
+      6000,
+      60,
+      'Page Files thumbnails loaded for image and video poster'
+    );
+    assert.ok(pfThumbs.count >= 2 && pfThumbs.hasPlay);
+
+    // Download Gallery Image.png from Page Files & check Downloads thumbnail
+    await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const cards = Array.from(document.querySelectorAll('#pf-list .item-card'));
+        const imgCard = cards.find((c) => /gallery/i.test(c.textContent));
+        if (!imgCard) throw new Error('Expected Gallery Image card in #pf-list');
+        imgCard.querySelector('.pf-one-dl-btn').click();
+      })();
+    `);
+    await waitFor(
+      () => browserDataStore.listDownloads().some((d) => d.state === 'completed' && /gallery/i.test(d.filename)),
+      6000,
+      60,
+      'Gallery Image download completed'
+    );
+    await mainWindow.webContents.executeJavaScript(`document.querySelector('.htab[data-hub="downloads"]').click();`);
+    const dlThumbLoaded = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const cards = Array.from(document.querySelectorAll('#dl-list .item-card'));
+            const card = cards.find((c) => /gallery/i.test(c.textContent));
+            const im = card ? card.querySelector('img.media-thumb-img') : null;
+            return im && !im.classList.contains('hidden') && im.complete && im.naturalWidth > 0;
+          })()
+        `),
+      5000,
+      50,
+      'Downloads view shows gallery.png thumbnail'
+    );
+    assert.equal(dlThumbLoaded, true);
+
+    // Bookmark Group Selector (+ New group..., Edit, All + group views)
+    await mainWindow.webContents.executeJavaScript(`document.querySelector('.htab[data-hub="bookmarks"]').click();`);
+    await waitFor(
+      () => mainWindow.webContents.executeJavaScript(`document.getElementById('bm-folder-select')?.options?.length >= 3`),
+      4000,
+      50,
+      'Bookmark folder select populated'
+    );
+    const customInputShown = await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const sel = document.getElementById('bm-folder-select');
+        sel.value = '__new__';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        document.getElementById('bm-title').value = 'Stage16 Gallery';
+        document.getElementById('bm-url').value = ${JSON.stringify(`${s16Base}/media-and-trackers`)};
+        const inp = document.getElementById('bm-folder');
+        inp.value = 'Research Archive';
+        return !inp.classList.contains('hidden');
+      })()
+    `);
+    assert.equal(customInputShown, true, 'Selecting + New group should reveal new group input');
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-bm-save').click();`);
+
+    await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const chip = document.querySelector('#bm-folders [data-bm-folder="Research Archive"]');
+            const hasCard = Array.from(document.querySelectorAll('#bm-list .item-card')).some((c) => c.textContent.includes('Stage16 Gallery'));
+            return Boolean(chip && hasCard);
+          })()
+        `),
+      5000,
+      50,
+      'Bookmark saved in new Research Archive group and visible in All'
+    );
+
+    // Click Research Archive chip filter -> visible, then Edit group to General -> moves cleanly
+    await mainWindow.webContents.executeJavaScript(`
+      document.querySelector('#bm-folders [data-bm-folder="Research Archive"]').click();
+    `);
+    await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          Array.from(document.querySelectorAll('#bm-list .item-card')).some((c) => c.textContent.includes('Stage16 Gallery'))
+        `),
+      4000,
+      50,
+      'Bookmark visible in assigned group filter'
+    );
+    const customInputHiddenAfterSelect = await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const cards = Array.from(document.querySelectorAll('#bm-list .item-card'));
+        const card = cards.find((c) => c.textContent.includes('Stage16 Gallery'));
+        card.querySelector('.edit-bm-btn').click();
+        const sel = document.getElementById('bm-folder-select');
+        sel.value = 'General';
+        sel.dispatchEvent(new Event('change', { bubbles: true }));
+        return document.getElementById('bm-folder').classList.contains('hidden');
+      })()
+    `);
+    assert.equal(customInputHiddenAfterSelect, true, 'Selecting existing group should hide custom input');
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-bm-save').click();`);
+    await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const chip = document.querySelector('#bm-folders [data-bm-folder="General"]');
+            return chip && chip.classList.contains('active') &&
+              Array.from(document.querySelectorAll('#bm-list .item-card')).some((c) => c.textContent.includes('Stage16 Gallery'));
+          })()
+        `),
+      4000,
+      50,
+      'Edited bookmark moved to General group'
+    );
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+
+    // Click intent:// link -> fallback S.browser_fallback_url loads & Shield counter resets to 0
+    await s16Tab.view.webContents.executeJavaScript(`document.getElementById('intent-fb-link').click();`, true);
+    await waitFor(
+      () => getTabById(s16Tab.id).url.includes('/intent-landed') && !getTabById(s16Tab.id).isLoading,
+      8000,
+      60,
+      'intent:// fallback URL loaded in WebView'
+    );
+    assert.equal(getTabById(s16Tab.id).blockedCount, 0, 'Shield count must reset on top-level navigation');
+    const shieldHiddenAfterNav = await waitFor(
+      () => mainWindow.webContents.executeJavaScript(`document.getElementById('shields-count-badge').classList.contains('hidden')`),
+      4000,
+      50,
+      'Shield badge hidden after top-level navigation'
+    );
+    assert.equal(shieldHiddenAfterNav, true);
+
+    // HTML5 Fullscreen Video (enter-html-full-screen / leave-html-full-screen)
+    await s16Tab.view.webContents.loadURL(`${s16Base}/video-fs`);
+    await waitFor(() => getTabById(s16Tab.id).url.includes('/video-fs') && !getTabById(s16Tab.id).isLoading, 8000, 60, 'video-fs loaded');
+    const normalY = s16Tab.view.getBounds().y;
+    assert.ok(normalY > 0, 'Expected non-zero top chrome bar before HTML5 fullscreen');
+
+    await s16Tab.view.webContents.executeJavaScript(`document.getElementById('go-fs').click();`, true);
+    const fsEntered = await waitFor(
+      async () => {
+        const fsId = await s16Tab.view.webContents.executeJavaScript(`document.fullscreenElement ? document.fullscreenElement.id : null`);
+        const b = getTabById(s16Tab.id).view.getBounds();
+        return fsId === 'fs-vid' && b.y === 0 ? { fsId, bounds: b } : null;
+      },
+      6000,
+      50,
+      'HTML5 video fullscreen expanded bounds cleanly'
+    );
+    assert.equal(fsEntered.fsId, 'fs-vid');
+    assert.equal(fsEntered.bounds.y, 0);
+
+    await s16Tab.view.webContents.executeJavaScript(`if (document.fullscreenElement) document.exitFullscreen();`, true);
+    await waitFor(
+      async () => {
+        const fsEl = await s16Tab.view.webContents.executeJavaScript(`document.fullscreenElement !== null`);
+        const b = getTabById(s16Tab.id).view.getBounds();
+        return !fsEl && b.y > 0;
+      },
+      6000,
+      50,
+      'HTML5 video exited fullscreen and restored chrome bounds'
+    );
+  } finally {
+    await new Promise((r) => stage16Server.close(r));
+  }
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 

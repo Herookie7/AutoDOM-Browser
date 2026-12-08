@@ -2,6 +2,10 @@ package com.autodom.browser
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Base64
@@ -11,6 +15,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URL
@@ -51,6 +56,68 @@ class AndroidDownloadEngine(
         var speedBps: Long = 0L,
         val connections: MutableList<HttpURLConnection> = mutableListOf()
     )
+
+    private fun generateThumbnailUri(id: String, file: File, mimeType: String): String {
+        if (!file.exists()) return ""
+        val ext = file.extension.lowercase()
+        val cleanMime = mimeType.lowercase()
+        val isImg = cleanMime.startsWith("image/") || ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+        val isVid = cleanMime.startsWith("video/") || ext in setOf("mp4", "webm", "mov", "mkv")
+        if (!isImg && !isVid) return ""
+
+        var rawBmp: Bitmap? = null
+        var scaledBmp: Bitmap? = null
+        return try {
+            val thumbsDir = File(context.cacheDir, "dl_thumbs").apply { mkdirs() }
+            val outFile = File(thumbsDir, "dl_${id.replace(Regex("[^a-zA-Z0-9_-]"), "")}.jpg")
+            if (isImg) {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(file.absolutePath, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return ""
+                var sample = 1
+                val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+                while (maxSide / sample > 256) sample *= 2
+                val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                rawBmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return ""
+            } else {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(file.absolutePath)
+                    rawBmp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                        retriever.getScaledFrameAtTime(
+                            500_000L,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC,
+                            128,
+                            128
+                        ) ?: retriever.getFrameAtTime(0L)
+                    } else {
+                        retriever.getFrameAtTime(500_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                            ?: retriever.getFrameAtTime(0L)
+                    }
+                } finally {
+                    try { retriever.release() } catch (_: Exception) {}
+                }
+                if (rawBmp == null) return ""
+            }
+            val bmp = rawBmp ?: return ""
+            val maxDim = 128f
+            val scale = minOf(1f, maxDim / maxOf(bmp.width, bmp.height).coerceAtLeast(1))
+            val outW = (bmp.width * scale).toInt().coerceAtLeast(16)
+            val outH = (bmp.height * scale).toInt().coerceAtLeast(16)
+            val targetBmp = if (scale < 1f) {
+                Bitmap.createScaledBitmap(bmp, outW, outH, true).also { scaledBmp = it }
+            } else bmp
+            FileOutputStream(outFile).use { fos ->
+                targetBmp.compress(Bitmap.CompressFormat.JPEG, 72, fos)
+            }
+            Uri.fromFile(outFile).toString()
+        } catch (_: Exception) {
+            ""
+        } finally {
+            try { if (scaledBmp != null && scaledBmp !== rawBmp) scaledBmp?.recycle() } catch (_: Exception) {}
+            try { rawBmp?.recycle() } catch (_: Exception) {}
+        }
+    }
 
     private fun allocateUniqueFile(desiredName: String): File {
         val dir = DownloadFileProvider.getDownloadsDir(context)
@@ -369,6 +436,7 @@ class AndroidDownloadEngine(
                 targetFile.parentFile?.mkdirs()
                 targetFile.writeBytes(bytes)
                 exportToPublicMediaStore(targetFile, rec.optString("mimeType"))
+                val thumbUri = generateThumbnailUri(id, targetFile, rec.optString("mimeType"))
                 val singlePart = computeSmartParts(bytes.size.toLong(), false).apply {
                     getJSONObject(0).put("downloaded", bytes.size.toLong()).put("done", true)
                 }
@@ -383,6 +451,7 @@ class AndroidDownloadEngine(
                         .put("speedBps", 0L)
                         .put("state", "completed")
                         .put("error", "")
+                        .apply { if (thumbUri.isNotEmpty()) put("thumbnailUrl", thumbUri) }
                 )
                 onUpdated(store.listDownloads())
                 onToast("Downloaded ${targetFile.name}", false)
@@ -595,6 +664,7 @@ class AndroidDownloadEngine(
             }
 
             exportToPublicMediaStore(targetFile, resolvedMime)
+            val thumbUri = generateThumbnailUri(id, targetFile, resolvedMime)
 
             val finalTotal = if (resolvedTotal > 0L) resolvedTotal else receivedTotal.get()
             store.updateDownload(
@@ -608,6 +678,7 @@ class AndroidDownloadEngine(
                     .put("speedBps", 0L)
                     .put("state", "completed")
                     .put("error", "")
+                    .apply { if (thumbUri.isNotEmpty()) put("thumbnailUrl", thumbUri) }
             )
             onUpdated(store.listDownloads())
             onToast("Downloaded ${targetFile.name}", false)

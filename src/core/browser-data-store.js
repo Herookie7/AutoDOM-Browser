@@ -122,27 +122,44 @@
     }
 
     // Bookmarks
-    listFolders() {
-      const folders = new Set(['General', 'Portals']);
-      for (const b of this.bookmarks.values()) {
-        if (b.folder) folders.add(b.folder);
+    resolveCanonicalFolder(rawFolder) {
+      const clean = String(rawFolder || 'General').trim() || 'General';
+      const targetLower = clean.toLowerCase();
+      for (const existing of this.listFolders()) {
+        if (existing.toLowerCase() === targetLower) return existing;
       }
-      return Array.from(folders).sort();
+      return clean;
+    }
+
+    listFolders() {
+      const seenLower = new Map();
+      for (const base of ['General', 'Portals']) {
+        seenLower.set(base.toLowerCase(), base);
+      }
+      for (const b of this.bookmarks.values()) {
+        const clean = String(b.folder || '').trim();
+        if (clean && !seenLower.has(clean.toLowerCase())) {
+          seenLower.set(clean.toLowerCase(), clean);
+        }
+      }
+      return Array.from(seenLower.values()).sort((a, b) => a.localeCompare(b));
     }
 
     listBookmarks({ folder = null, query = '' } = {}) {
       const q = String(query || '').trim().toLowerCase();
+      const targetFolder = folder && folder !== 'All' ? String(folder).trim().toLowerCase() : null;
       return Array.from(this.bookmarks.values())
         .filter((b) => {
-          if (folder && folder !== 'All' && b.folder !== folder) return false;
+          const itemFolder = String(b.folder || 'General').trim() || 'General';
+          if (targetFolder && itemFolder.toLowerCase() !== targetFolder) return false;
           if (q) {
-            const hay = `${b.title || ''} ${b.url || ''} ${b.folder || ''}`.toLowerCase();
+            const hay = `${b.title || ''} ${b.url || ''} ${itemFolder}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
           return true;
         })
         .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-        .map((b) => ({ ...b }));
+        .map((b) => ({ ...b, folder: String(b.folder || 'General').trim() || 'General' }));
     }
 
     findBookmarkByUrl(rawUrl) {
@@ -160,11 +177,12 @@
         target = Array.from(this.bookmarks.values()).find((b) => b.url === normUrl);
       }
       const now = Date.now();
+      const resolvedFolder = this.resolveCanonicalFolder(folder);
       const record = {
         id: target ? target.id : storage.generateId(),
         url: normUrl,
         title: String(title || '').trim() || normUrl,
-        folder: String(folder || 'General').trim() || 'General',
+        folder: resolvedFolder,
         createdAt: target ? target.createdAt : now,
         updatedAt: now,
       };

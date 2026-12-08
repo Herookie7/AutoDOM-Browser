@@ -100,9 +100,23 @@
       max-width: none !important;
       overflow-x: visible !important;
     }
-    img, canvas, video {
+    img, canvas {
       max-width: 100% !important;
       height: auto !important;
+    }
+    video:not(:fullscreen):not(:-webkit-full-screen) {
+      max-width: 100% !important;
+    }
+    :fullscreen,
+    :-webkit-full-screen,
+    :fullscreen video,
+    :-webkit-full-screen video,
+    .html5-video-player.ytp-fullscreen,
+    .html5-video-player.ytp-fullscreen video {
+      max-width: none !important;
+      max-height: none !important;
+      width: 100% !important;
+      height: 100% !important;
     }
     svg, iframe, embed, object {
       max-width: 100% !important;

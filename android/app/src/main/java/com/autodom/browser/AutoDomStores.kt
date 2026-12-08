@@ -681,24 +681,46 @@ class AndroidBrowserDataStore(context: Context) {
     }
 
     @Synchronized
+    private fun resolveCanonicalFolder(rawFolder: String?): String {
+        val clean = rawFolder?.trim()?.ifEmpty { "General" } ?: "General"
+        val lower = clean.lowercase()
+        val existingArr = listFolders()
+        for (i in 0 until existingArr.length()) {
+            val ex = existingArr.optString(i)
+            if (ex.lowercase() == lower) return ex
+        }
+        return clean
+    }
+
+    @Synchronized
     fun listFolders(): JSONArray {
-        val set = linkedSetOf("General", "Portals")
+        val map = linkedMapOf("general" to "General", "portals" to "Portals")
         for (b in bookmarks.values) {
             val f = b.optString("folder").trim()
-            if (f.isNotEmpty()) set.add(f)
+            if (f.isNotEmpty() && !map.containsKey(f.lowercase())) {
+                map[f.lowercase()] = f
+            }
         }
-        return JSONArray().apply { set.sorted().forEach { put(it) } }
+        return JSONArray().apply { map.values.sortedBy { it.lowercase() }.forEach { put(it) } }
     }
 
     @Synchronized
     fun listBookmarks(folder: String? = null, query: String = ""): JSONArray {
         val q = query.trim().lowercase()
+        val targetFolder = folder?.trim()?.takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }?.lowercase()
         val filtered = bookmarks.values.filter { b ->
-            val fMatch = folder.isNullOrBlank() || folder == "All" || b.optString("folder") == folder
-            val qMatch = q.isEmpty() || "${b.optString("title")} ${b.optString("url")} ${b.optString("folder")}".lowercase().contains(q)
+            val bFolder = b.optString("folder").trim().ifEmpty { "General" }
+            val fMatch = targetFolder == null || bFolder.lowercase() == targetFolder
+            val qMatch = q.isEmpty() || "${b.optString("title")} ${b.optString("url")} $bFolder".lowercase().contains(q)
             fMatch && qMatch
         }.sortedByDescending { it.optLong("updatedAt", 0L) }
-        return JSONArray().apply { filtered.forEach { put(JSONObject(it.toString())) } }
+        return JSONArray().apply {
+            filtered.forEach { b ->
+                val copy = JSONObject(b.toString())
+                copy.put("folder", copy.optString("folder").trim().ifEmpty { "General" })
+                put(copy)
+            }
+        }
     }
 
     @Synchronized
@@ -712,11 +734,13 @@ class AndroidBrowserDataStore(context: Context) {
     fun addBookmark(input: JSONObject): JSONObject {
         val url = input.optString("url").trim()
         require(url.isNotEmpty()) { "Valid bookmark URL is required" }
+        val inputId = input.optString("id").trim()
         val title = input.optString("title").trim().ifEmpty { url }
-        val folder = input.optString("folder").trim().ifEmpty { "General" }
-        val existing = bookmarks.values.firstOrNull { it.optString("url") == url }
+        val folder = resolveCanonicalFolder(input.optString("folder"))
+        val existing = (if (inputId.isNotEmpty()) bookmarks[inputId] else null)
+            ?: bookmarks.values.firstOrNull { it.optString("url") == url }
         val now = System.currentTimeMillis()
-        val id = existing?.optString("id") ?: UUID.randomUUID().toString()
+        val id = existing?.optString("id")?.ifBlank { null } ?: UUID.randomUUID().toString()
         val rec = JSONObject().apply {
             put("id", id)
             put("url", url)
@@ -951,7 +975,7 @@ class AndroidBrowserDataStore(context: Context) {
         private val DISALLOWED_DOWNLOAD_HOSTS = setOf(
             "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "youtube-nocookie.com", "googlevideo.com"
         )
-        private val DOWNLOADABLE_EXTS = setOf("pdf", "xlsx", "xls", "csv", "docx", "doc", "zip", "png", "jpg", "jpeg", "mp4")
+        private val DOWNLOADABLE_EXTS = setOf("pdf", "xlsx", "xls", "csv", "docx", "doc", "zip", "png", "jpg", "jpeg", "webp", "gif", "mp4", "webm", "mov")
         private val TRACKER_PATH = Regex("/(gtag/js|analytics\\.js|fbevents\\.js|pagead/|adserver|ads/|telemetry|tracking|beacon)", RegexOption.IGNORE_CASE)
         private val TRACKER_SUB = Regex("^(ads?|adservice|analytics|metrics|pixel|tracker|telemetry)\\.", RegexOption.IGNORE_CASE)
         private val EXCLUDED_HISTORY_SCHEME = Regex("^(about|chrome|chrome-extension|devtools|autodom|javascript|data|blob|view-source|file):", RegexOption.IGNORE_CASE)
@@ -1018,8 +1042,8 @@ class AndroidBrowserDataStore(context: Context) {
                 val ext = seg.substringAfterLast('.', "").lowercase()
                 if (!DOWNLOADABLE_EXTS.contains(ext)) return null
                 val kind = when (ext) {
-                    "png", "jpg", "jpeg" -> "image"
-                    "mp4" -> "video"
+                    "png", "jpg", "jpeg", "webp", "gif" -> "image"
+                    "mp4", "webm", "mov" -> "video"
                     "xlsx", "xls", "csv" -> "spreadsheet"
                     "zip" -> "archive"
                     else -> "document"
@@ -1033,6 +1057,19 @@ class AndroidBrowserDataStore(context: Context) {
                     .put("label", seg.ifBlank { "portal-file.$ext" })
             } catch (_: Exception) {
                 null
+            }
+        }
+
+        fun normalizeBlockedRequestKey(requestUrl: String?): String {
+            val raw = requestUrl?.trim() ?: return ""
+            if (raw.isEmpty()) return ""
+            return try {
+                val u = URI(raw)
+                val host = (u.host ?: "").lowercase()
+                val cleanPath = (u.path ?: "/").trimEnd('/').ifEmpty { "/" }
+                if (host.isNotEmpty()) "$host$cleanPath" else raw.lowercase().take(240)
+            } catch (_: Exception) {
+                raw.lowercase().substringBefore('?').substringBefore('#').take(240)
             }
         }
 

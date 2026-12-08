@@ -18,11 +18,17 @@
     'png',
     'jpg',
     'jpeg',
+    'webp',
+    'gif',
     'mp4',
+    'webm',
+    'mov',
   ]);
 
   const DOC_EXTENSIONS = new Set(['pdf', 'xlsx', 'xls', 'csv', 'docx', 'doc', 'zip']);
-  const MEDIA_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'mp4']);
+  const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
+  const VIDEO_EXTENSIONS = new Set(['mp4', 'webm', 'mov']);
+  const MEDIA_EXTENSIONS = new Set([...IMAGE_EXTENSIONS, ...VIDEO_EXTENSIONS]);
   const DEFAULT_MULTIPART_THRESHOLD_BYTES = 2 * 1024 * 1024; // 2 MB
 
   const MIME_TO_EXT = {
@@ -37,7 +43,11 @@
     'application/x-zip-compressed': 'zip',
     'image/png': 'png',
     'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/gif': 'gif',
     'video/mp4': 'mp4',
+    'video/webm': 'webm',
+    'video/quicktime': 'mov',
   };
 
   // Explicit compliance guard: reject torrent / magnet / YouTube stream extraction URLs
@@ -222,7 +232,7 @@
 
     let kind = 'document';
     if (MEDIA_EXTENSIONS.has(resolvedExt) || cleanMime.startsWith('image/') || cleanMime.startsWith('video/')) {
-      kind = cleanMime.startsWith('video/') || resolvedExt === 'mp4' ? 'video' : 'image';
+      kind = cleanMime.startsWith('video/') || VIDEO_EXTENSIONS.has(resolvedExt) ? 'video' : 'image';
     } else if (resolvedExt === 'xlsx' || resolvedExt === 'xls' || resolvedExt === 'csv') {
       kind = 'spreadsheet';
     } else if (resolvedExt === 'zip') {
@@ -295,35 +305,73 @@
     if (!raw) return '';
     const navMatch = raw.match(/(?:location(?:\.href)?\s*=\s*|window\.open\s*\(\s*|download(?:File)?\s*\(\s*|export(?:Report|File|Csv|Pdf)?\s*\(\s*)['"]([^'"]+)['"]/i);
     if (navMatch && navMatch[1]) return navMatch[1].trim();
-    const extMatch = raw.match(/['"]([^'"\s]+\.(?:pdf|xlsx|xls|csv|docx|doc|zip|png|jpg|jpeg|mp4)(?:\?[^'"]*)?)['"]/i);
+    const extMatch = raw.match(/['"]([^'"\s]+\.(?:pdf|xlsx|xls|csv|docx|doc|zip|png|jpg|jpeg|webp|gif|mp4|webm|mov)(?:\?[^'"]*)?)['"]/i);
     if (extMatch && extMatch[1]) return extMatch[1].trim();
     return '';
+  }
+
+  function resolveAbsoluteUrlSafe(raw, baseUrl) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed || trimmed === '#' || trimmed.toLowerCase().startsWith('javascript:')) return '';
+    if (isClientGeneratedUrl(trimmed)) return trimmed;
+    try {
+      return baseUrl ? new URL(trimmed, baseUrl).toString() : new URL(trimmed).toString();
+    } catch {
+      return '';
+    }
+  }
+
+  function captureElementThumbnail(doc, el, maxDim = 96) {
+    if (!doc || !el || !doc.createElement) return '';
+    try {
+      const tag = (el.tagName || '').toLowerCase();
+      let srcW = 0;
+      let srcH = 0;
+      if (tag === 'img') {
+        if (!el.complete || !el.naturalWidth || !el.naturalHeight) return '';
+        srcW = el.naturalWidth;
+        srcH = el.naturalHeight;
+      } else if (tag === 'video') {
+        if ((el.readyState || 0) < 2 || !el.videoWidth || !el.videoHeight) return '';
+        srcW = el.videoWidth;
+        srcH = el.videoHeight;
+      } else {
+        return '';
+      }
+      const scale = Math.min(1, maxDim / Math.max(srcW, srcH));
+      const w = Math.max(16, Math.round(srcW * scale));
+      const h = Math.max(16, Math.round(srcH * scale));
+      const canvas = doc.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext && canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(el, 0, 0, w, h);
+      const out = canvas.toDataURL('image/jpeg', 0.68);
+      return out && out.length <= 24000 ? out : '';
+    } catch {
+      return '';
+    }
   }
 
   function extractPageFilesFromDocument(doc, baseUrl = '') {
     if (!doc || !doc.querySelectorAll) return [];
     const effectiveBase = baseUrl || (doc.location && doc.location.href) || '';
     const byKey = new Map();
+    let inlineThumbCount = 0;
+    const MAX_INLINE_THUMBS = 20;
 
     const consider = (
       rawHref,
-      { hint = '', mimeHint = '', forceAttachment = false, source = 'link', sizeBytes = 0, dataUrl = '' } = {}
+      { hint = '', mimeHint = '', forceAttachment = false, source = 'link', sizeBytes = 0, dataUrl = '', thumbnailUrl = '' } = {}
     ) => {
       if (!rawHref) return;
       const trimmedHref = String(rawHref).trim();
       if (!trimmedHref || trimmedHref === '#' || trimmedHref.toLowerCase().startsWith('javascript:')) return;
       if (/^data:image\/svg\+xml/i.test(trimmedHref)) return;
 
-      let resolved = '';
-      if (isClientGeneratedUrl(trimmedHref)) {
-        resolved = trimmedHref;
-      } else {
-        try {
-          resolved = effectiveBase ? new URL(trimmedHref, effectiveBase).toString() : new URL(trimmedHref).toString();
-        } catch {
-          return;
-        }
-      }
+      const resolved = resolveAbsoluteUrlSafe(trimmedHref, effectiveBase);
+      if (!resolved) return;
 
       const info = classifyDownloadableResource({
         url: resolved,
@@ -333,6 +381,15 @@
         allowClientUrls: Boolean(forceAttachment || isClientGeneratedUrl(resolved)),
       });
       if (!info.downloadable) return;
+
+      let resolvedThumb = String(thumbnailUrl || '').trim();
+      if (!resolvedThumb && info.kind === 'image') {
+        if (/^data:image\//i.test(resolved) && resolved.length <= 180000) {
+          resolvedThumb = resolved;
+        } else if (/^https?:/i.test(resolved)) {
+          resolvedThumb = resolved;
+        }
+      }
 
       const key = canonicalizeDownloadKey(resolved);
       const existing = byKey.get(key);
@@ -349,7 +406,10 @@
           sizeBytes: Number(sizeBytes) || 0,
           referer: effectiveBase,
           dataUrl: dataUrl || (resolved.startsWith('data:') ? resolved : ''),
+          thumbnailUrl: resolvedThumb,
         });
+      } else if (resolvedThumb && !existing.thumbnailUrl) {
+        existing.thumbnailUrl = resolvedThumb;
       }
     };
 
@@ -360,11 +420,14 @@
       const href = a.getAttribute('href') || a.getAttribute('data-download') || a.getAttribute('data-url') || '';
       const dlAttr = a.getAttribute('download');
       const hint = (dlAttr && dlAttr.trim()) || (a.getAttribute('aria-label') || '').trim() || (a.textContent || '').replace(/\s+/g, ' ').trim();
+      const childImg = a.querySelector('img[src]');
+      const childThumb = childImg ? resolveAbsoluteUrlSafe(childImg.getAttribute('src') || '', effectiveBase) : '';
       consider(href, {
         hint,
         mimeHint: a.getAttribute('type') || '',
         forceAttachment: a.hasAttribute('download'),
         source: isClientGeneratedUrl(href) ? 'blob' : 'link',
+        thumbnailUrl: childThumb,
       });
     });
 
@@ -403,20 +466,33 @@
       const w = Number(img.getAttribute('width') || img.naturalWidth || 0);
       const h = Number(img.getAttribute('height') || img.naturalHeight || 0);
       if ((w > 0 && w <= 2) && (h > 0 && h <= 2)) return; // skip 1x1 pixels
+      let thumb = '';
+      if (inlineThumbCount < MAX_INLINE_THUMBS) {
+        thumb = captureElementThumbnail(doc, img, 96);
+        if (thumb) inlineThumbCount += 1;
+      }
       consider(img.getAttribute('src') || '', {
         hint: img.getAttribute('alt') || '',
         source: 'image',
+        thumbnailUrl: thumb,
       });
     });
 
     doc.querySelectorAll('video').forEach((video) => {
       if (isAutoDomUi(video)) return;
+      const posterUrl = resolveAbsoluteUrlSafe(video.getAttribute('poster') || '', effectiveBase);
+      let thumb = posterUrl;
+      if (!thumb && inlineThumbCount < MAX_INLINE_THUMBS) {
+        thumb = captureElementThumbnail(doc, video, 96);
+        if (thumb) inlineThumbCount += 1;
+      }
       const src = video.getAttribute('src');
-      if (src) consider(src, { source: 'video' });
+      if (src) consider(src, { source: 'video', thumbnailUrl: thumb });
       video.querySelectorAll('source[src]').forEach((s) => {
         consider(s.getAttribute('src') || '', {
           mimeHint: s.getAttribute('type') || '',
           source: 'video',
+          thumbnailUrl: thumb,
         });
       });
     });
@@ -437,9 +513,15 @@
       const key = canonicalizeDownloadKey(item.url);
       const prev = byKey.get(key);
       if (prev) {
-        byKey.set(key, { ...prev, ...item, canonicalKey: key, label: item.label || prev.label });
+        byKey.set(key, {
+          ...prev,
+          ...item,
+          canonicalKey: key,
+          label: item.label || prev.label,
+          thumbnailUrl: item.thumbnailUrl || prev.thumbnailUrl || '',
+        });
       } else {
-        byKey.set(key, { ...item, canonicalKey: key });
+        byKey.set(key, { ...item, canonicalKey: key, thumbnailUrl: item.thumbnailUrl || '' });
       }
     }
 

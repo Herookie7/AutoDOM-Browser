@@ -328,3 +328,30 @@ test('Host-based Shields block ad hosts cleanly and distillDocument strips ad DO
   const unfiltered = distillDocument(dom.window.document, { url: 'https://portal.edu', stripAdsTrackers: false });
   assert.equal(unfiltered.fields.length, 2);
 });
+
+test('extractPageFilesFromDocument captures thumbnailUrl for images, wrapped anchor images, and video posters', () => {
+  const dom = new JSDOM(
+    `<!DOCTYPE html><body>
+      <img src="https://cdn.example.com/photo.webp" alt="Photo Preview" width="320" height="200" />
+      <a href="/reports/annual.pdf"><img src="/thumbs/annual-cover.png" width="200" height="260" />Annual Report</a>
+      <video src="/clips/lecture.webm" poster="/thumbs/lecture-poster.jpg"></video>
+    </body>`,
+    { url: 'https://portal.example.edu/gallery' }
+  );
+  const files = extractPageFilesFromDocument(dom.window.document, 'https://portal.example.edu/gallery');
+  const byUrl = new Map(files.map((f) => [f.url, f]));
+
+  const imgItem = byUrl.get('https://cdn.example.com/photo.webp');
+  assert.ok(imgItem);
+  assert.equal(imgItem.kind, 'image');
+  assert.equal(imgItem.thumbnailUrl, 'https://cdn.example.com/photo.webp');
+
+  const pdfWithThumb = byUrl.get('https://portal.example.edu/reports/annual.pdf');
+  assert.ok(pdfWithThumb);
+  assert.equal(pdfWithThumb.thumbnailUrl, 'https://portal.example.edu/thumbs/annual-cover.png');
+
+  const videoWithPoster = byUrl.get('https://portal.example.edu/clips/lecture.webm');
+  assert.ok(videoWithPoster);
+  assert.equal(videoWithPoster.kind, 'video');
+  assert.equal(videoWithPoster.thumbnailUrl, 'https://portal.example.edu/thumbs/lecture-poster.jpg');
+});

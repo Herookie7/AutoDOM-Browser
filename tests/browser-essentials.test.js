@@ -7,7 +7,12 @@ const os = require('os');
 const path = require('path');
 
 const { BrowserDataStore, isHistoryExcludedUrl } = require('../src/core/browser-data-store');
-const { shouldBlockRequest, isThirdPartyRequest } = require('../src/core/content-blocker');
+const {
+  shouldBlockRequest,
+  isThirdPartyRequest,
+  normalizeBlockedRequestKey,
+  recordBlockedRequestForTab,
+} = require('../src/core/content-blocker');
 
 test('BrowserDataStore manages bookmarks with folders, search, pinned portals, and toggle', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-bdata-'));
@@ -129,4 +134,67 @@ test('ContentBlocker blocks ad/tracker hosts and 3rd-party telemetry without tou
 
   // Respects per-site Shields toggle off
   assert.equal(shouldBlockRequest('https://www.google-analytics.com/analytics.js', pageUrl, shieldsOff).blocked, false);
+});
+
+test('ContentBlocker deduplicates Shorts/telemetry polling per navigation session and resets cleanly', () => {
+  assert.equal(
+    normalizeBlockedRequestKey('https://www.youtube.com/api/stats/playback/?docid=abc&ei=111&cpn=x1'),
+    'www.youtube.com/api/stats/playback'
+  );
+  assert.equal(
+    normalizeBlockedRequestKey('https://www.youtube.com/api/stats/playback?docid=def&ei=222&cpn=x2'),
+    'www.youtube.com/api/stats/playback'
+  );
+
+  const tabState = { blockedCount: 0, blockedTrackerKeys: new Set() };
+  assert.equal(recordBlockedRequestForTab(tabState, 'https://www.youtube.com/api/stats/qoe?ei=1&seq=1'), true);
+  assert.equal(recordBlockedRequestForTab(tabState, 'https://www.youtube.com/api/stats/qoe?ei=2&seq=2'), false);
+  assert.equal(recordBlockedRequestForTab(tabState, 'https://www.youtube.com/api/stats/qoe/?ei=3&seq=3'), false);
+  assert.equal(recordBlockedRequestForTab(tabState, 'https://doubleclick.net/pagead/view?cb=1'), true);
+  assert.equal(tabState.blockedCount, 2);
+
+  // Respects maxKeys cap
+  assert.equal(recordBlockedRequestForTab(tabState, 'https://metrics.vendor.com/beacon?a=1', 2), false);
+  assert.equal(tabState.blockedCount, 2);
+});
+
+test('BrowserDataStore normalizes bookmark group casing, lists defaults + custom groups, and updates groups cleanly', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-bmgroups-'));
+  const store = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
+
+  const first = store.addBookmark({
+    title: 'Student Results',
+    url: 'https://uni.example.edu/results',
+    folder: 'University',
+  });
+  // Case-insensitive match reuses canonical 'University'
+  const second = store.addBookmark({
+    title: 'Exam Timetable',
+    url: 'https://uni.example.edu/timetable',
+    folder: '  university ',
+  });
+
+  assert.equal(second.folder, 'University');
+  const folders = store.listFolders();
+  assert.ok(folders.includes('General'));
+  assert.ok(folders.includes('Portals'));
+  assert.ok(folders.includes('University'));
+  assert.equal(folders.filter((f) => f.toLowerCase() === 'university').length, 1);
+
+  assert.equal(store.listBookmarks({ folder: 'All' }).length, 2);
+  assert.equal(store.listBookmarks({ folder: 'University' }).length, 2);
+  assert.equal(store.listBookmarks({ folder: 'university' }).length, 2);
+
+  // Editing existing bookmark by id moves group consistently
+  const updated = store.addBookmark({
+    id: first.id,
+    title: 'Student Results',
+    url: 'https://uni.example.edu/results',
+    folder: 'Work Docs',
+  });
+  assert.equal(updated.id, first.id);
+  assert.equal(updated.folder, 'Work Docs');
+  assert.equal(store.listBookmarks({ folder: 'University' }).length, 1);
+  assert.equal(store.listBookmarks({ folder: 'Work Docs' }).length, 1);
+  assert.equal(store.listBookmarks({ folder: 'All' }).length, 2);
 });

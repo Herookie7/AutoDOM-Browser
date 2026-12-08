@@ -3,10 +3,12 @@ package com.autodom.browser
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -15,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
@@ -35,6 +38,8 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.net.URLEncoder
+import java.util.Collections
+import java.util.HashSet
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -55,6 +60,7 @@ class MainActivity : Activity() {
         val hiddenSelectors: MutableList<String> = mutableListOf(),
         var blockedCount: Int = 0,
         var blockedPopupsCount: Int = 0,
+        val blockedTrackerKeys: MutableSet<String> = Collections.synchronizedSet(HashSet()),
         var hasInjectedBottomUi: Boolean = false,
         var lastScrollX: Int = 0,
         var lastScrollY: Int = 0,
@@ -80,6 +86,10 @@ class MainActivity : Activity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var shellWebView: WebView
     private lateinit var pageContainer: FrameLayout
+    private lateinit var fullscreenContainer: FrameLayout
+    private var customFullscreenView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var preFullscreenOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
 
     private lateinit var jobStore: AndroidJobStore
     private lateinit var recipeStore: AndroidRecipeStore
@@ -202,6 +212,16 @@ class MainActivity : Activity() {
             pageContainer,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        fullscreenContainer = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+        }
+        rootContainer.addView(
+            fullscreenContainer,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
 
         setContentView(rootContainer)
         applyAppWindowTheme()
@@ -273,6 +293,9 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(tabSleepRunnable)
+        customFullscreenView?.let { fullscreenContainer.removeView(it) }
+        customFullscreenView = null
+        customViewCallback = null
         persistSessionState()
         super.onDestroy()
         downloadEngine.shutdown()
@@ -305,6 +328,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (customFullscreenView != null) {
+            exitVideoFullscreen()
+            return
+        }
         if (immersiveMode || chromeAutoHidden) {
             immersiveMode = false
             chromeAutoHidden = false
@@ -367,6 +394,7 @@ class MainActivity : Activity() {
         s.builtInZoomControls = true
         s.displayZoomControls = false
         s.textZoom = 100
+        s.mediaPlaybackRequiresUserGesture = false
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         s.userAgentString = if (tab.desktopMode) desktopUa else mobileUa
         val shields = browserDataStore.getShieldsForOrigin(tab.url)
@@ -583,6 +611,208 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun setFullscreenSystemUi(fullscreen: Boolean) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.insetsController?.let { ctrl ->
+                if (fullscreen) {
+                    ctrl.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                    ctrl.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                } else {
+                    ctrl.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                }
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            if (fullscreen) {
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                        or View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    )
+            } else {
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+        if (!fullscreen) applyAppWindowTheme()
+    }
+
+    private fun enterVideoFullscreen(view: View?, callback: WebChromeClient.CustomViewCallback?) {
+        if (view == null) {
+            try { callback?.onCustomViewHidden() } catch (_: Exception) {}
+            return
+        }
+        if (customFullscreenView != null) {
+            customFullscreenView?.let { fullscreenContainer.removeView(it) }
+            try { customViewCallback?.onCustomViewHidden() } catch (_: Exception) {}
+        }
+        preFullscreenOrientation = requestedOrientation
+        customFullscreenView = view
+        customViewCallback = callback
+        (view.parent as? ViewGroup)?.removeView(view)
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.addView(
+            view,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        )
+        fullscreenContainer.visibility = View.VISIBLE
+        fullscreenContainer.bringToFront()
+        setFullscreenSystemUi(true)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
+    }
+
+    private fun exitVideoFullscreen() {
+        val view = customFullscreenView
+        val cb = customViewCallback
+        customFullscreenView = null
+        customViewCallback = null
+        if (view != null) {
+            fullscreenContainer.removeView(view)
+        }
+        fullscreenContainer.removeAllViews()
+        fullscreenContainer.visibility = View.GONE
+        requestedOrientation = preFullscreenOrientation
+        setFullscreenSystemUi(false)
+        try { cb?.onCustomViewHidden() } catch (_: Exception) {}
+        updateLayoutBounds()
+    }
+
+    private fun recordBlockedTracker(tab: TabState, requestUrl: String): Boolean {
+        val key = AndroidBrowserDataStore.normalizeBlockedRequestKey(requestUrl)
+        if (key.isBlank()) return false
+        synchronized(tab.blockedTrackerKeys) {
+            if (tab.blockedTrackerKeys.contains(key)) return false
+            if (tab.blockedTrackerKeys.size >= 500) {
+                tab.blockedTrackerKeys.clear()
+            }
+            tab.blockedTrackerKeys.add(key)
+            tab.blockedCount = tab.blockedTrackerKeys.size
+        }
+        return true
+    }
+
+    private fun buildPlayStoreUrl(rawId: String?): String? {
+        val clean = (rawId ?: "").trim()
+        if (!Regex("^[a-zA-Z0-9_]+(\\.[a-zA-Z0-9_]+)+$").matches(clean)) return null
+        return "https://play.google.com/store/apps/details?id=${Uri.encode(clean)}"
+    }
+
+    private fun buildIntentFallbackUrl(rawUrl: String, parsedIntent: Intent?): String? {
+        val fromExtra = parsedIntent?.getStringExtra("browser_fallback_url")?.trim()
+        if (!fromExtra.isNullOrBlank() && Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(fromExtra)) {
+            return fromExtra
+        }
+        val markerIdx = rawUrl.indexOf("#Intent;", ignoreCase = true)
+        val body = if (markerIdx >= 0) rawUrl.substring(0, markerIdx) else rawUrl
+        val meta = if (markerIdx >= 0) rawUrl.substring(markerIdx + 8) else ""
+        val bodyAfterScheme = body.replaceFirst(Regex("^intent://", RegexOption.IGNORE_CASE), "")
+
+        var declaredScheme = ""
+        var pkgParam = ""
+        for (part in meta.split(';')) {
+            when {
+                part == "end" -> break
+                part.startsWith("S.browser_fallback_url=") -> {
+                    val decoded = Uri.decode(part.substringAfter("S.browser_fallback_url=")).trim()
+                    if (Regex("^https?://", RegexOption.IGNORE_CASE).containsMatchIn(decoded)) {
+                        return decoded
+                    }
+                }
+                part.startsWith("scheme=") -> declaredScheme = part.substringAfter("scheme=").trim().lowercase()
+                part.startsWith("package=") -> pkgParam = part.substringAfter("package=").trim()
+            }
+        }
+        if ((declaredScheme == "http" || declaredScheme == "https") && bodyAfterScheme.isNotBlank()) {
+            return "$declaredScheme://$bodyAfterScheme"
+        }
+        val idMatch = Regex("(?:^|[?&#])id=([^&#;]+)").find(rawUrl)?.groupValues?.getOrNull(1)?.let { Uri.decode(it) }
+        val playId = idMatch ?: pkgParam.ifBlank { parsedIntent?.`package` ?: "" }
+        buildPlayStoreUrl(playId)?.let { return it }
+        return null
+    }
+
+    private fun handleCustomUrlNavigation(tab: TabState, rawUrl: String?, view: WebView?): Boolean {
+        val raw = (rawUrl ?: "").trim()
+        if (raw.isBlank()) return false
+        // Do not misclassify host:port inputs (e.g. localhost:3000 or example.com:8443/path) as custom schemes.
+        if (Regex("^(localhost|\\d+\\.\\d+\\.\\d+\\.\\d+|[a-zA-Z0-9.-]+\\.[a-zA-Z]{2,}):\\d+(/.*)?$", RegexOption.IGNORE_CASE).matches(raw)) {
+            return false
+        }
+        val schemeMatch = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*):").find(raw) ?: return false
+        val scheme = schemeMatch.groupValues[1].lowercase()
+        if (scheme in setOf("http", "https", "about", "file", "data", "blob", "javascript", "autodom")) {
+            return false
+        }
+
+        val targetWebView = view ?: tab.webView
+        if (scheme == "intent") {
+            val parsedIntent = try {
+                Intent.parseUri(raw, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                }
+            } catch (_: Exception) {
+                null
+            }
+            val fallbackUrl = buildIntentFallbackUrl(raw, parsedIntent)
+            val intentScheme = parsedIntent?.scheme?.lowercase() ?: ""
+            val hasExternalTarget = parsedIntent != null && (
+                (intentScheme.isNotBlank() && intentScheme !in setOf("http", "https", "intent")) ||
+                    !parsedIntent.`package`.isNullOrBlank()
+                )
+            if (hasExternalTarget && parsedIntent != null) {
+                try {
+                    startActivity(parsedIntent)
+                    return true
+                } catch (_: Exception) {
+                    // Fall through to extracted web/Play Store fallback URL.
+                }
+            }
+            if (!fallbackUrl.isNullOrBlank() && targetWebView != null) {
+                uiHandler.post { targetWebView.loadUrl(fallbackUrl) }
+                return true
+            }
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "No app available for this link"))
+            return true
+        }
+
+        if (scheme == "market") {
+            try {
+                val marketIntent = Intent(Intent.ACTION_VIEW, Uri.parse(raw)).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                }
+                startActivity(marketIntent)
+                return true
+            } catch (_: Exception) {
+                val idMatch = Regex("(?:^|[?&])id=([^&#]+)").find(raw)?.groupValues?.getOrNull(1)?.let { Uri.decode(it) }
+                val qMatch = Regex("(?:^|[?&])q=([^&#]+)").find(raw)?.groupValues?.getOrNull(1)
+                val fallback = buildPlayStoreUrl(idMatch)
+                    ?: qMatch?.let { "https://play.google.com/store/search?q=$it" }
+                if (!fallback.isNullOrBlank() && targetWebView != null) {
+                    uiHandler.post { targetWebView.loadUrl(fallback) }
+                    return true
+                }
+                sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "No Play Store app installed"))
+                return true
+            }
+        }
+
+        try {
+            val extIntent = Intent(Intent.ACTION_VIEW, Uri.parse(raw)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            startActivity(extIntent)
+        } catch (_: ActivityNotFoundException) {
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "No app available to open $scheme: link"))
+        } catch (_: Exception) {
+            sendToShell("autodom:toast", JSONObject().put("type", "warn").put("message", "Unable to open $scheme: link"))
+        }
+        return true
+    }
+
     private fun updateLayoutBounds(animateChrome: Boolean = false) {
         val density = resources.displayMetrics.density
         val hideChrome = (immersiveMode || chromeAutoHidden) && !drawerOpen && !overlayOpen
@@ -738,18 +968,28 @@ class MainActivity : Activity() {
                 }
                 return super.onCreateWindow(view, isDialog, isUserGesture, resultMsg)
             }
+
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                enterVideoFullscreen(view, callback)
+            }
+
+            override fun onHideCustomView() {
+                exitVideoFullscreen()
+            }
         }
 
         wv.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = false
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val targetUrl = request?.url?.toString() ?: return false
+                return handleCustomUrlNavigation(tab, targetUrl, view)
+            }
 
             override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
                 val reqUrl = request?.url?.toString() ?: return null
                 val shields = browserDataStore.getShieldsForOrigin(tab.url)
                 if (AndroidBrowserDataStore.shouldBlockRequest(reqUrl, tab.url, shields)) {
-                    uiHandler.post {
-                        tab.blockedCount += 1
-                        emitStateUpdate()
+                    if (recordBlockedTracker(tab, reqUrl)) {
+                        uiHandler.post { if (tab.id == activeTabId) emitStateUpdate() }
                     }
                     return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
                 }
@@ -768,6 +1008,7 @@ class MainActivity : Activity() {
                 tab.navigatedDuringRun = true
                 tab.xrayVisible = false
                 tab.lastInspection = null
+                tab.blockedTrackerKeys.clear()
                 tab.blockedCount = 0
                 tab.blockedPopupsCount = 0
                 tab.hasInjectedBottomUi = false
@@ -960,6 +1201,9 @@ class MainActivity : Activity() {
 
     private fun closeTab(tabId: String) {
         val tab = tabs[tabId] ?: return
+        if (tabId == activeTabId && customFullscreenView != null) {
+            exitVideoFullscreen()
+        }
         if (!tab.isPrivate && tab.url.isNotBlank() && !tab.url.startsWith("about:")) {
             closedTabs.add(
                 0,
@@ -1001,6 +1245,9 @@ class MainActivity : Activity() {
 
     private fun switchTab(tabId: String, skipSessionSave: Boolean = false) {
         val tab = tabs[tabId] ?: return
+        if (customFullscreenView != null) {
+            exitVideoFullscreen()
+        }
         activeTabId = tabId
         tab.lastActiveAt = System.currentTimeMillis()
         chromeAutoHidden = false
@@ -1200,6 +1447,7 @@ class MainActivity : Activity() {
                 put("referer", referer)
                 put("userAgent", ua)
                 put("dataUrl", rawItem.optString("dataUrl").ifBlank { prev?.optString("dataUrl") ?: "" })
+                put("thumbnailUrl", rawItem.optString("thumbnailUrl").ifBlank { prev?.optString("thumbnailUrl") ?: "" })
             }
             map[key] = merged
         }
@@ -1869,7 +2117,11 @@ class MainActivity : Activity() {
                             val raw = JSONObject("{\"v\":$payload}").optString("v")
                             chromeAutoHidden = false
                             val tab = activeTabId?.let { tabs[it] }
-                            if (tab != null) wakeTab(tab).loadUrl(normalizeUrl(raw))
+                            if (tab != null) {
+                                if (!handleCustomUrlNavigation(tab, raw, tab.webView)) {
+                                    wakeTab(tab).loadUrl(normalizeUrl(raw))
+                                }
+                            }
                             resolveShellRequest(reqId, null, "true")
                         }
                         "shell:go-back" -> {

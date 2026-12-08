@@ -87,6 +87,7 @@
 
     bmTitle: document.getElementById('bm-title'),
     bmUrl: document.getElementById('bm-url'),
+    bmFolderSelect: document.getElementById('bm-folder-select'),
     bmFolder: document.getElementById('bm-folder'),
     btnBmSave: document.getElementById('btn-bm-save'),
     btnBmPin: document.getElementById('btn-bm-pin'),
@@ -445,6 +446,240 @@ for (const row of autodom.data) {
 
   let activeHubTab = 'menu';
   let activeBookmarkFolder = 'All';
+  let editingBookmarkId = null;
+
+  const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp|avif)$/i;
+  const VIDEO_EXT_RE = /\.(mp4|webm|mov|m4v|mkv)$/i;
+  const mediaThumbCache = new Map(); // canonicalUrl -> dataUrl
+  const videoThumbQueue = [];
+  const videoThumbInFlight = new Map();
+  let activeVideoThumbCount = 0;
+
+  function setMediaThumbCache(key, value) {
+    if (!key || !value) return;
+    if (mediaThumbCache.has(key)) mediaThumbCache.delete(key);
+    mediaThumbCache.set(key, value);
+    while (mediaThumbCache.size > 60) {
+      const oldest = mediaThumbCache.keys().next().value;
+      mediaThumbCache.delete(oldest);
+    }
+  }
+
+  function getItemMediaKind(item) {
+    if (!item) return 'document';
+    const k = String(item.kind || '').toLowerCase();
+    if (k === 'image' || k === 'video') return k;
+    const mime = String(item.mimeType || '').toLowerCase();
+    if (mime.startsWith('image/')) return 'image';
+    if (mime.startsWith('video/')) return 'video';
+    const nameOrUrl = String(item.filename || item.url || '').split('?')[0].split('#')[0];
+    if (IMAGE_EXT_RE.test(nameOrUrl)) return 'image';
+    if (VIDEO_EXT_RE.test(nameOrUrl)) return 'video';
+    return k || 'document';
+  }
+
+  function getItemFallbackTag(item, mediaKind) {
+    const ext = String(item?.ext || '').trim();
+    if (ext && ext !== 'bin') return ext.toUpperCase().slice(0, 4);
+    const nameOrUrl = String(item?.filename || item?.url || '').split('?')[0].split('#')[0];
+    const m = nameOrUrl.match(/\.([a-z0-9]{2,5})$/i);
+    if (m) return m[1].toUpperCase().slice(0, 4);
+    if (mediaKind === 'image') return 'IMG';
+    if (mediaKind === 'video') return 'VID';
+    return 'FILE';
+  }
+
+  function pumpVideoThumbQueue() {
+    while (activeVideoThumbCount < 2 && videoThumbQueue.length > 0) {
+      const task = videoThumbQueue.shift();
+      if (!task) continue;
+      activeVideoThumbCount += 1;
+      const vid = document.createElement('video');
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.preload = 'metadata';
+      if (/^https?:/i.test(task.src)) vid.crossOrigin = 'anonymous';
+
+      let finished = false;
+      const cleanup = () => {
+        if (vid.parentNode) vid.remove();
+        vid.onloadeddata = null;
+        vid.onseeked = null;
+        vid.onerror = null;
+        try {
+          vid.removeAttribute('src');
+          vid.load();
+        } catch {
+          // ignore
+        }
+        activeVideoThumbCount = Math.max(0, activeVideoThumbCount - 1);
+        pumpVideoThumbQueue();
+      };
+      const done = (dataUrl) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (dataUrl) setMediaThumbCache(task.src, dataUrl);
+        const listeners = videoThumbInFlight.get(task.src) || [];
+        videoThumbInFlight.delete(task.src);
+        cleanup();
+        for (const cb of listeners) cb(dataUrl || '');
+      };
+      const timer = setTimeout(() => done(''), 1800);
+
+      const grabFrame = () => {
+        try {
+          const vw = vid.videoWidth || 0;
+          const vh = vid.videoHeight || 0;
+          if (!vw || !vh) {
+            done('');
+            return;
+          }
+          const scale = Math.min(1, 96 / Math.max(vw, vh));
+          const cw = Math.max(16, Math.round(vw * scale));
+          const ch = Math.max(16, Math.round(vh * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = cw;
+          canvas.height = ch;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            done('');
+            return;
+          }
+          ctx.drawImage(vid, 0, 0, cw, ch);
+          done(canvas.toDataURL('image/jpeg', 0.68));
+        } catch {
+          done('');
+        }
+      };
+
+      vid.onloadedmetadata = () => {
+        try {
+          const targetTime = Number.isFinite(vid.duration) && vid.duration > 0.6 ? 0.45 : 0;
+          if (targetTime > 0) vid.currentTime = targetTime;
+        } catch {
+          // fallback to loadeddata
+        }
+      };
+      vid.onseeked = grabFrame;
+      vid.onloadeddata = () => {
+        if (vid.currentTime === 0) grabFrame();
+      };
+      vid.onerror = () => done('');
+      vid.src = task.src;
+    }
+  }
+
+  function requestVideoFrameThumb(srcUrl, cb) {
+    if (!srcUrl || /^blob:/i.test(srcUrl)) return;
+    if (mediaThumbCache.has(srcUrl)) {
+      cb(mediaThumbCache.get(srcUrl));
+      return;
+    }
+    const existingListeners = videoThumbInFlight.get(srcUrl);
+    if (existingListeners) {
+      existingListeners.push(cb);
+      return;
+    }
+    videoThumbInFlight.set(srcUrl, [cb]);
+    videoThumbQueue.push({ src: srcUrl });
+    pumpVideoThumbQueue();
+  }
+
+  function buildThumbBoxHtml(item) {
+    const mediaKind = getItemMediaKind(item);
+    const fallbackLabel = getItemFallbackTag(item, mediaKind);
+    const playHtml = mediaKind === 'video' ? '<span class="media-thumb-play">▶</span>' : '';
+    return `
+      <div class="media-thumb-box" data-media-kind="${escapeHtml(mediaKind)}">
+        <img class="media-thumb-img hidden" decoding="async" referrerpolicy="no-referrer" alt="" />
+        <span class="media-thumb-fallback">${escapeHtml(fallbackLabel)}</span>
+        ${playHtml}
+      </div>
+    `;
+  }
+
+  function bindCardThumbnail(cardEl, item) {
+    const box = cardEl.querySelector('.media-thumb-box');
+    if (!box) return;
+    const imgEl = box.querySelector('.media-thumb-img');
+    const fbEl = box.querySelector('.media-thumb-fallback');
+    if (!imgEl || !fbEl) return;
+
+    const mediaKind = getItemMediaKind(item);
+    if (mediaKind !== 'image' && mediaKind !== 'video') return;
+
+    const revealThumb = () => {
+      if (!imgEl.isConnected) return;
+      imgEl.classList.remove('hidden');
+      fbEl.classList.add('hidden');
+    };
+
+    const showThumb = (src) => {
+      if (!src || !imgEl.isConnected) return;
+      imgEl.onload = revealThumb;
+      imgEl.onerror = () => {
+        if (!imgEl.isConnected) return;
+        imgEl.classList.add('hidden');
+        fbEl.classList.remove('hidden');
+      };
+      imgEl.src = src;
+      if (imgEl.complete && imgEl.naturalWidth > 0) {
+        revealThumb();
+      }
+    };
+
+    const directSrc =
+      item.thumbnailUrl ||
+      (mediaKind === 'image'
+        ? (item.fileUrl ||
+            (item.dataUrl && /^data:image\//i.test(item.dataUrl) ? item.dataUrl : '') ||
+            (/^https?:/i.test(String(item.url || '')) ? item.url : ''))
+        : '');
+
+    if (directSrc) {
+      showThumb(directSrc);
+      return;
+    }
+
+    if (mediaKind === 'video') {
+      const videoSrc =
+        item.fileUrl ||
+        (item.dataUrl && /^data:video\//i.test(item.dataUrl) ? item.dataUrl : '') ||
+        (/^https?:/i.test(String(item.url || '')) ? item.url : '');
+      if (videoSrc) {
+        requestVideoFrameThumb(videoSrc, (thumbDataUrl) => {
+          if (thumbDataUrl) showThumb(thumbDataUrl);
+        });
+      }
+    }
+  }
+
+  let lastBookmarkFolders = ['General', 'Portals'];
+
+  function syncBookmarkFolderSelect(folders = [], preferred = null) {
+    lastBookmarkFolders = Array.isArray(folders) && folders.length ? folders : ['General', 'Portals'];
+    if (!els.bmFolderSelect) return;
+    const desired =
+      preferred !== null
+        ? String(preferred || 'General').trim() || 'General'
+        : els.bmFolderSelect.value || 'General';
+
+    const opts = lastBookmarkFolders.map((f) => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`);
+    opts.push('<option value="__new__">+ New group…</option>');
+    els.bmFolderSelect.innerHTML = opts.join('');
+
+    if (desired === '__new__') {
+      els.bmFolderSelect.value = '__new__';
+    } else {
+      const match = lastBookmarkFolders.find((f) => f.toLowerCase() === desired.toLowerCase());
+      els.bmFolderSelect.value = match || lastBookmarkFolders[0] || 'General';
+    }
+    if (els.bmFolder) {
+      const showCustom = els.bmFolderSelect.value === '__new__';
+      els.bmFolder.classList.toggle('hidden', !showCustom);
+    }
+  }
 
   function openHub(tabName = 'menu') {
     activeHubTab = tabName;
@@ -484,6 +719,11 @@ for (const row of autodom.data) {
       }),
     ]);
 
+    syncBookmarkFolderSelect(
+      folders || ['General', 'Portals'],
+      activeBookmarkFolder !== 'All' ? activeBookmarkFolder : undefined
+    );
+
     if (els.bmFolders) {
       const allFolders = ['All', ...(folders || [])];
       els.bmFolders.innerHTML = allFolders
@@ -501,7 +741,7 @@ for (const row of autodom.data) {
     }
 
     if (shellState?.activeTab && document.activeElement !== els.bmTitle && document.activeElement !== els.bmUrl) {
-      if (!els.bmUrl.value) {
+      if (!els.bmUrl.value && !editingBookmarkId) {
         els.bmTitle.value = shellState.activeTab.title || '';
         els.bmUrl.value = shellState.activeTab.url || '';
       }
@@ -524,6 +764,7 @@ for (const row of autodom.data) {
         <div class="item-sub">${escapeHtml(b.url)}</div>
         <div class="btn-row" style="margin-top:8px;">
           <button class="btn btn-xs btn-primary open-bm-btn" type="button">Open</button>
+          <button class="btn btn-xs btn-secondary edit-bm-btn" type="button">Edit</button>
           <button class="btn btn-xs btn-secondary pin-bm-btn" type="button">Pin</button>
           <button class="btn btn-xs btn-secondary del-bm-btn" type="button">Delete</button>
         </div>
@@ -532,11 +773,20 @@ for (const row of autodom.data) {
         api.navigate(b.url);
         closeHub();
       });
+      card.querySelector('.edit-bm-btn').addEventListener('click', () => {
+        editingBookmarkId = b.id;
+        els.bmTitle.value = b.title || '';
+        els.bmUrl.value = b.url || '';
+        if (els.bmFolder) els.bmFolder.value = '';
+        syncBookmarkFolderSelect(lastBookmarkFolders, b.folder || 'General');
+        els.bmTitle.focus();
+      });
       card.querySelector('.pin-bm-btn').addEventListener('click', async () => {
         await api.pinPortal({ title: b.title, url: b.url });
         showToast('Pinned to Start Page');
       });
       card.querySelector('.del-bm-btn').addEventListener('click', async () => {
+        if (editingBookmarkId === b.id) editingBookmarkId = null;
         await api.deleteBookmark(b.id);
         await refreshBookmarks();
         showToast('Bookmark deleted');
@@ -700,21 +950,27 @@ for (const row of autodom.data) {
       const card = document.createElement('div');
       card.className = 'item-card';
       card.dataset.dlId = d.id;
+      const thumbHtml = buildThumbBoxHtml(d);
       card.innerHTML = `
-        <div class="item-top">
-          <span class="item-title">${escapeHtml(d.filename)}</span>
-          <div class="btn-row-tight">
-            ${partsTag}
-            <span class="type-tag ${d.state === 'completed' ? 'req' : ''}">${escapeHtml(d.state)}</span>
+        <div class="dl-media-row">
+          ${thumbHtml}
+          <div class="dl-media-main">
+            <div class="item-top">
+              <span class="item-title">${escapeHtml(d.filename)}</span>
+              <div class="btn-row-tight">
+                ${partsTag}
+                <span class="type-tag ${d.state === 'completed' ? 'req' : ''}">${escapeHtml(d.state)}</span>
+              </div>
+            </div>
+            <div class="dl-progress-track"><div class="dl-progress-fill ${fillCls}" style="width:${pct}%"></div></div>
+            <div class="dl-meta-row">
+              <span>${escapeHtml(sizeText)}${speedText ? ` · <strong>${escapeHtml(speedText)}</strong>` : ''}</span>
+              <span>${total > 0 || d.state === 'completed' ? `${pct}%` : ''}</span>
+            </div>
+            <div class="item-sub">${escapeHtml(d.savePath || d.url)}</div>
+            ${d.error ? `<div class="item-sub" style="color:#dc2626;">${escapeHtml(d.error)}</div>` : ''}
           </div>
         </div>
-        <div class="dl-progress-track"><div class="dl-progress-fill ${fillCls}" style="width:${pct}%"></div></div>
-        <div class="dl-meta-row">
-          <span>${escapeHtml(sizeText)}${speedText ? ` · <strong>${escapeHtml(speedText)}</strong>` : ''}</span>
-          <span>${total > 0 || d.state === 'completed' ? `${pct}%` : ''}</span>
-        </div>
-        <div class="item-sub">${escapeHtml(d.savePath || d.url)}</div>
-        ${d.error ? `<div class="item-sub" style="color:#dc2626;">${escapeHtml(d.error)}</div>` : ''}
         <div class="btn-row" style="margin-top:8px;">
           ${(d.state === 'in_progress' || d.state === 'queued') && api.pauseDownload ? '<button class="btn btn-xs btn-secondary pause-dl-btn" type="button">Pause</button>' : ''}
           ${d.state === 'paused' && api.resumeDownload ? '<button class="btn btn-xs btn-primary resume-dl-btn" type="button">Resume</button>' : ''}
@@ -742,6 +998,7 @@ for (const row of autodom.data) {
         await refreshDownloads();
       });
       els.dlList.appendChild(card);
+      bindCardThumbnail(card, d);
     }
   }
 
@@ -834,18 +1091,24 @@ for (const row of autodom.data) {
       const sizeBytes = Number(f.sizeBytes ?? f.size) || 0;
       const sizeStr = sizeBytes ? fmtBytes(sizeBytes) : '';
       const subText = formatPageFileSubtitle(f, sizeStr);
+      const thumbHtml = buildThumbBoxHtml(f);
       card.innerHTML = `
-        <div class="item-top">
-          <div class="pf-item-head">
-            <input type="checkbox" class="pf-item-chk" ${checked ? 'checked' : ''} aria-label="Select file" />
-            <span class="item-title">${escapeHtml(f.filename || f.label)}</span>
-          </div>
-          <div class="btn-row-tight">
-            <span class="type-tag">.${escapeHtml((f.ext || 'file').toUpperCase())}</span>
-            <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
+        <div class="pf-media-row">
+          <input type="checkbox" class="pf-item-chk" ${checked ? 'checked' : ''} aria-label="Select file" />
+          ${thumbHtml}
+          <div class="pf-media-main">
+            <div class="item-top">
+              <div class="pf-item-head">
+                <span class="item-title">${escapeHtml(f.filename || f.label)}</span>
+              </div>
+              <div class="btn-row-tight">
+                <span class="type-tag">.${escapeHtml((f.ext || 'file').toUpperCase())}</span>
+                <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
+              </div>
+            </div>
+            <div class="pf-sub-ellipsis" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
           </div>
         </div>
-        <div class="pf-sub-ellipsis" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
       `;
       card.querySelector('.pf-item-chk').addEventListener('change', (ev) => {
         if (ev.target.checked) selectedPageFileUrls.add(itemKey);
@@ -858,6 +1121,7 @@ for (const row of autodom.data) {
         openHub('downloads');
       });
       els.pfList.appendChild(card);
+      bindCardThumbnail(card, f);
     }
   }
 
@@ -2352,17 +2616,52 @@ for (const row of autodom.data) {
   if (els.btnUnhideElements) els.btnUnhideElements.addEventListener('click', restoreHiddenEls);
   if (els.btnShieldUnhide) els.btnShieldUnhide.addEventListener('click', restoreHiddenEls);
 
+  if (els.bmFolderSelect) {
+    els.bmFolderSelect.addEventListener('change', () => {
+      const isNew = els.bmFolderSelect.value === '__new__';
+      if (els.bmFolder) {
+        els.bmFolder.classList.toggle('hidden', !isNew);
+        if (isNew) {
+          els.bmFolder.focus();
+        } else {
+          els.bmFolder.value = '';
+        }
+      }
+    });
+  }
   if (els.btnBmSave) {
     els.btnBmSave.addEventListener('click', async () => {
       try {
         const url = els.bmUrl.value.trim() || shellState?.activeTab?.url || '';
         const title = els.bmTitle.value.trim() || shellState?.activeTab?.title || url;
-        const folder = els.bmFolder.value.trim() || 'General';
-        await api.addBookmark({ url, title, folder });
+        const selectedGroup = els.bmFolderSelect ? els.bmFolderSelect.value : '';
+        const typedGroup = els.bmFolder ? els.bmFolder.value.trim() : '';
+        const folder =
+          selectedGroup === '__new__'
+            ? typedGroup || 'General'
+            : typedGroup || selectedGroup || 'General';
+        const saved = await api.addBookmark({
+          id: editingBookmarkId || undefined,
+          url,
+          title,
+          folder,
+        });
+        editingBookmarkId = null;
         els.bmTitle.value = '';
         els.bmUrl.value = '';
+        if (els.bmFolder) {
+          els.bmFolder.value = '';
+          els.bmFolder.classList.add('hidden');
+        }
+        const savedFolder = (saved && saved.folder) || folder;
+        if (activeBookmarkFolder !== 'All' && activeBookmarkFolder.toLowerCase() !== savedFolder.toLowerCase()) {
+          activeBookmarkFolder = savedFolder;
+        }
         await refreshBookmarks();
-        showToast('Bookmark saved');
+        if (els.bmFolderSelect && savedFolder) {
+          els.bmFolderSelect.value = savedFolder;
+        }
+        showToast(`Bookmark saved to "${savedFolder}"`);
       } catch (err) {
         showToast(err.message, true);
       }

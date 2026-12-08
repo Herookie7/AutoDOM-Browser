@@ -27,8 +27,9 @@ const { RecipeStore } = require('../core/recipe-store');
 const { VaultStore } = require('../core/vault-store');
 const { BrowserDataStore } = require('../core/browser-data-store');
 const { SessionStore } = require('../core/session-store');
-const { shouldBlockRequest, isThirdPartyRequest } = require('../core/content-blocker');
+const { shouldBlockRequest, isThirdPartyRequest, recordBlockedRequestForTab } = require('../core/content-blocker');
 const { canonicalizeDownloadKey, classifyDownloadableResource } = require('../core/download-utils');
+const { resolveCustomSchemeNavigation } = require('../core/url-scheme-utils');
 const { DownloadEngine } = require('./download-engine');
 const { startDemoServer } = require('./demo-server');
 
@@ -49,6 +50,7 @@ let chromeHeight = 86;
 let bottomInset = 0;
 let overlayOpen = false;
 let immersiveMode = false;
+let htmlFullscreen = false;
 let chromeAutoHidden = false;
 
 const IS_E2E_MODE = process.env.AUTODOM_E2E === '1';
@@ -273,10 +275,10 @@ function layoutActiveTab({ animate = false } = {}) {
   const prevWidth = lastLayoutBounds ? lastLayoutBounds.width : null;
   const [width, height] = mainWindow.getContentSize();
   const isMobile = width < 768;
-  const hideChromeBars = (immersiveMode || (isMobile && chromeAutoHidden)) && !drawerOpen && !overlayOpen;
+  const hideChromeBars = htmlFullscreen || ((immersiveMode || (isMobile && chromeAutoHidden)) && !drawerOpen && !overlayOpen);
   const effectiveTop = hideChromeBars ? 0 : chromeHeight;
   const effectiveBottom = hideChromeBars ? 0 : (isMobile ? bottomInset : 0);
-  const rightMargin = !isMobile && drawerOpen ? drawerWidth : 0;
+  const rightMargin = htmlFullscreen || !(!isMobile && drawerOpen) ? 0 : drawerWidth;
   const targetBounds = {
     x: 0,
     y: effectiveTop,
@@ -477,6 +479,7 @@ function upsertTabPageFile(tab, item, emitIfNew = false) {
     referer,
     userAgent: ua,
     dataUrl: item.dataUrl || (prev && prev.dataUrl) || '',
+    thumbnailUrl: item.thumbnailUrl || (prev && prev.thumbnailUrl) || '',
   };
 
   store.set(key, merged);
@@ -605,8 +608,7 @@ function configureSession(partitionName) {
     const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(firstParty) : null;
     const check = shouldBlockRequest(details.url, firstParty, shields, details.resourceType);
     if (check.blocked) {
-      if (tab) {
-        tab.blockedCount = (tab.blockedCount || 0) + 1;
+      if (tab && recordBlockedRequestForTab(tab, details.url)) {
         emitStateUpdate();
       }
       callback({ cancel: true });
@@ -1334,6 +1336,17 @@ function createAndAttachTabView(tab) {
   }
 
   wc.setWindowOpenHandler(({ url }) => {
+    const schemeCheck = resolveCustomSchemeNavigation(url);
+    if (schemeCheck.action !== 'allow_in_app') {
+      if (schemeCheck.action === 'external_or_fallback' && schemeCheck.fallbackUrl) {
+        createTab(schemeCheck.fallbackUrl, true, { isPrivate: tab.isPrivate, desktopMode: tab.desktopMode });
+      } else if (schemeCheck.action === 'external' || schemeCheck.action === 'external_or_fallback') {
+        shell.openExternal(schemeCheck.url || url).catch(() => {
+          sendToShell('autodom:toast', { message: 'No external app installed for this link' });
+        });
+      }
+      return { action: 'deny' };
+    }
     const shields = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
     const isAd = shouldBlockRequest(url, tab.url, shields, 'mainFrame').blocked;
     const isPopupBlocked =
@@ -1346,6 +1359,41 @@ function createAndAttachTabView(tab) {
     }
     createTab(url, true, { isPrivate: tab.isPrivate, desktopMode: tab.desktopMode });
     return { action: 'deny' };
+  });
+
+  wc.on('will-navigate', (event, navUrl) => {
+    const schemeCheck = resolveCustomSchemeNavigation(navUrl);
+    if (schemeCheck.action === 'allow_in_app') return;
+    event.preventDefault();
+    if (schemeCheck.action === 'external_or_fallback') {
+      if (schemeCheck.fallbackUrl) {
+        wc.loadURL(schemeCheck.fallbackUrl).catch(() => {});
+      } else {
+        shell.openExternal(schemeCheck.url || navUrl).catch(() => {
+          sendToShell('autodom:toast', { message: 'Unable to open external link' });
+        });
+      }
+    } else if (schemeCheck.action === 'external') {
+      shell.openExternal(navUrl).catch(() => {
+        sendToShell('autodom:toast', { message: 'No app installed to open link' });
+      });
+    }
+  });
+
+  wc.on('enter-html-full-screen', () => {
+    if (tab.id === activeTabId) {
+      htmlFullscreen = true;
+      layoutActiveTab();
+      emitStateUpdate();
+    }
+  });
+
+  wc.on('leave-html-full-screen', () => {
+    if (htmlFullscreen) {
+      htmlFullscreen = false;
+      layoutActiveTab();
+      emitStateUpdate();
+    }
   });
 
   wc.on('found-in-page', (_event, result) => {
@@ -1388,6 +1436,7 @@ function createAndAttachTabView(tab) {
     tab.lastInspection = null;
     tab.blockedCount = 0;
     tab.blockedPopupsCount = 0;
+    if (tab.blockedTrackerKeys) tab.blockedTrackerKeys.clear();
     tab.injectedUi = null;
     tab.scrollX = 0;
     tab.scrollY = 0;
@@ -1510,6 +1559,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     hiddenSelectors: [],
     blockedCount: 0,
     blockedPopupsCount: 0,
+    blockedTrackerKeys: new Set(),
     pageFileToken: null,
     xrayVisible: false,
     lastInspection: null,
@@ -1629,6 +1679,7 @@ function closeTab(tabId) {
   clearTabPageFiles(tabId);
   tabOrder = tabOrder.filter((id) => id !== tabId);
 
+  if (htmlFullscreen) htmlFullscreen = false;
   if (tabOrder.length === 0) {
     createTab(getDefaultHomeUrl(), true);
   } else if (activeTabId == tabId) {
@@ -1651,6 +1702,7 @@ function switchTab(tabId, opts = {}) {
   activeTabId = tabId;
   tab.lastActiveAt = Date.now();
   chromeAutoHidden = false;
+  htmlFullscreen = false;
   if (tab.isSleeping || !tab.view) {
     wakeTab(tab);
   } else {
@@ -1842,6 +1894,18 @@ function registerIpcHandlers() {
     if (!tab) return;
     if (tab.isSleeping || !tab.view) wakeTab(tab);
     chromeAutoHidden = false;
+    const rawTrimmed = String(rawUrl || '').trim();
+    const schemeCheck = resolveCustomSchemeNavigation(rawTrimmed);
+    if (schemeCheck.action !== 'allow_in_app') {
+      if (schemeCheck.action === 'external_or_fallback' && schemeCheck.fallbackUrl) {
+        tab.view.webContents.loadURL(schemeCheck.fallbackUrl).catch(() => {});
+      } else if (schemeCheck.action === 'external' || schemeCheck.action === 'external_or_fallback') {
+        shell.openExternal(schemeCheck.url || rawTrimmed).catch(() => {
+          sendToShell('autodom:toast', { message: 'No external app installed for this link' });
+        });
+      }
+      return;
+    }
     const url = appendThemeQueryIfStartUrl(normalizeNavigationUrl(rawUrl, getDefaultHomeUrl()));
     tab.view.webContents.loadURL(url).catch(() => {});
   });
@@ -1945,7 +2009,19 @@ function registerIpcHandlers() {
   ipcMain.handle('browser:history-clear', (_e, range) => browserDataStore.clearHistory(range || 'all'));
 
   // Downloads & Page Files
-  ipcMain.handle('browser:downloads-list', () => browserDataStore.listDownloads());
+  ipcMain.handle('browser:downloads-list', () => {
+    const list = browserDataStore.listDownloads();
+    return list.map((d) => {
+      if (d && d.state === 'completed' && d.savePath && !d.fileUrl) {
+        const isMedia = /\.(png|jpe?g|webp|gif|bmp|mp4|webm|mov|mkv)$/i.test(d.savePath) ||
+          /^(image|video)\//i.test(String(d.mimeType || ''));
+        if (isMedia && fs.existsSync(d.savePath)) {
+          return { ...d, fileUrl: pathToFileURL(d.savePath).href };
+        }
+      }
+      return d;
+    });
+  });
   const enrichDownloadItem = (tab, item) => {
     const storeMap = tab ? getTabPageFilesMap(tab.id) : null;
     const rawKey = item.canonicalKey || (tab ? canonicalPageFileKey(tab.id, item.url) : '');
