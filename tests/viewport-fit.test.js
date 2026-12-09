@@ -185,4 +185,13 @@ test('applyForceDark toggles dark and AMOLED modes while preserving media, input
   assert.equal(r3.mode, 'off');
   assert.equal(doc.getElementById(DARK_STYLE_ID), null);
   assert.equal(doc.documentElement.hasAttribute('data-autodom-dark'), false);
+
+  // Fullscreen exclusions & applyFitMobile skipping during fullscreen
+  applyForceDark(doc, 'dark');
+  const cssWithFs = doc.getElementById(DARK_STYLE_ID).textContent;
+  assert.match(cssWithFs, /autodom-has-fullscreen[\s\S]*filter:\s*none\s*!important/);
+  Object.defineProperty(doc, 'fullscreenElement', { value: doc.body, configurable: true });
+  const skipped = applyFitMobile(doc);
+  assert.equal(skipped.applied, false);
+  assert.equal(skipped.skippedFullscreen, true);
 });

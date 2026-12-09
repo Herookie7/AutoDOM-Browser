@@ -581,6 +581,7 @@ class AndroidBrowserDataStore(context: Context) {
         .put("blockAdsTrackers", true)
         .put("blockPopups", true)
         .put("isolateThirdParty", true)
+        .put("darkenPages", true)
         .put("darkMode", "off")
 
     init {
@@ -633,6 +634,7 @@ class AndroidBrowserDataStore(context: Context) {
             }
             root.optJSONObject("defaultShields")?.let { ds ->
                 defaultShields = JSONObject(ds.toString())
+                if (!defaultShields.has("darkenPages")) defaultShields.put("darkenPages", true)
             }
             val savedTheme = root.optString("appTheme", defaultShields.optString("darkMode", "off"))
             appTheme = if (savedTheme in listOf("off", "dark", "amoled")) savedTheme else "off"
@@ -707,7 +709,10 @@ class AndroidBrowserDataStore(context: Context) {
     @Synchronized
     fun listBookmarks(folder: String? = null, query: String = ""): JSONArray {
         val q = query.trim().lowercase()
-        val targetFolder = folder?.trim()?.takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) }?.lowercase()
+        val targetFolder = folder
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() && !it.equals("All", ignoreCase = true) && !it.equals("null", ignoreCase = true) }
+            ?.lowercase()
         val filtered = bookmarks.values.filter { b ->
             val bFolder = b.optString("folder").trim().ifEmpty { "General" }
             val fMatch = targetFolder == null || bFolder.lowercase() == targetFolder
@@ -917,17 +922,23 @@ class AndroidBrowserDataStore(context: Context) {
     }
 
     @Synchronized
+    fun getDefaultShields(): JSONObject = JSONObject(defaultShields.toString())
+
+    @Synchronized
     fun getShieldsForOrigin(urlOrOrigin: String?): JSONObject {
         val origin = normalizeOrigin(urlOrOrigin)
         val ov = if (origin.isNotEmpty()) originShields[origin] else null
         val siteDm = ov?.optString("darkMode")?.takeIf { it in listOf("off", "dark", "amoled") } ?: "auto"
-        val dm = if (siteDm != "auto") siteDm else getAppTheme()
+        val darkenPages = defaultShields.optBoolean("darkenPages", true)
+        val defaultPageDark = if (darkenPages) getAppTheme() else "off"
+        val dm = if (siteDm != "auto") siteDm else defaultPageDark
         return JSONObject().apply {
             put("origin", origin)
             put("shieldsEnabled", ov?.optBoolean("shieldsEnabled", defaultShields.optBoolean("shieldsEnabled", true)) ?: defaultShields.optBoolean("shieldsEnabled", true))
             put("blockAdsTrackers", ov?.optBoolean("blockAdsTrackers", defaultShields.optBoolean("blockAdsTrackers", true)) ?: defaultShields.optBoolean("blockAdsTrackers", true))
             put("blockPopups", ov?.optBoolean("blockPopups", defaultShields.optBoolean("blockPopups", true)) ?: defaultShields.optBoolean("blockPopups", true))
             put("isolateThirdParty", ov?.optBoolean("isolateThirdParty", defaultShields.optBoolean("isolateThirdParty", true)) ?: defaultShields.optBoolean("isolateThirdParty", true))
+            put("darkenPages", darkenPages)
             put("darkMode", dm)
             put("siteDarkMode", siteDm)
         }
@@ -935,8 +946,19 @@ class AndroidBrowserDataStore(context: Context) {
 
     @Synchronized
     fun setShieldsForOrigin(urlOrOrigin: String?, patch: JSONObject): JSONObject {
+        if (patch.has("darkenPages")) {
+            defaultShields.put("darkenPages", patch.optBoolean("darkenPages", true))
+        }
         val origin = normalizeOrigin(urlOrOrigin)
-        if (origin.isEmpty()) return JSONObject(defaultShields.toString()).put("darkMode", getAppTheme()).put("siteDarkMode", "auto")
+        if (origin.isEmpty()) {
+            if (patch.has("darkenPages")) save()
+            val dp = defaultShields.optBoolean("darkenPages", true)
+            val dm = if (dp) getAppTheme() else "off"
+            return JSONObject(defaultShields.toString())
+                .put("darkenPages", dp)
+                .put("darkMode", dm)
+                .put("siteDarkMode", "auto")
+        }
         val prev = originShields[origin] ?: JSONObject()
         val next = JSONObject(prev.toString())
         for (k in listOf("shieldsEnabled", "blockAdsTrackers", "blockPopups", "isolateThirdParty")) {

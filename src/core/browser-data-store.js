@@ -57,6 +57,7 @@
         blockAdsTrackers: true,
         blockPopups: true,
         isolateThirdParty: true,
+        darkenPages: true,
         darkMode: 'off',
       };
       this.appTheme = 'off';
@@ -92,6 +93,7 @@
           blockAdsTrackers: parsed.defaultShields.blockAdsTrackers !== false,
           blockPopups: parsed.defaultShields.blockPopups !== false,
           isolateThirdParty: parsed.defaultShields.isolateThirdParty !== false,
+          darkenPages: parsed.defaultShields.darkenPages !== false,
           darkMode: dm,
         };
       }
@@ -418,7 +420,7 @@
     }
 
     updateDefaultShields(patch = {}) {
-      for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {
+      for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty', 'darkenPages']) {
         if (patch[k] !== undefined) this.defaultShields[k] = Boolean(patch[k]);
       }
       if (patch.darkMode !== undefined && ['off', 'dark', 'amoled'].includes(patch.darkMode)) {
@@ -433,13 +435,16 @@
       const origin = normalizeOrigin(urlOrOrigin);
       const override = origin && this.originShields[origin] ? this.originShields[origin] : {};
       const siteDarkMode = ['off', 'dark', 'amoled'].includes(override.darkMode) ? override.darkMode : 'auto';
-      const dm = siteDarkMode !== 'auto' ? siteDarkMode : this.getAppTheme();
+      const darkenPages = this.defaultShields.darkenPages !== false;
+      const defaultPageDark = darkenPages ? this.getAppTheme() : 'off';
+      const dm = siteDarkMode !== 'auto' ? siteDarkMode : defaultPageDark;
       return {
         origin,
         shieldsEnabled: override.shieldsEnabled !== undefined ? override.shieldsEnabled : this.defaultShields.shieldsEnabled,
         blockAdsTrackers: override.blockAdsTrackers !== undefined ? override.blockAdsTrackers : this.defaultShields.blockAdsTrackers,
         blockPopups: override.blockPopups !== undefined ? override.blockPopups : this.defaultShields.blockPopups,
         isolateThirdParty: override.isolateThirdParty !== undefined ? override.isolateThirdParty : this.defaultShields.isolateThirdParty,
+        darkenPages,
         darkMode: dm,
         siteDarkMode,
         hasOverride: Boolean(origin && this.originShields[origin]),
@@ -447,8 +452,14 @@
     }
 
     setShieldsForOrigin(urlOrOrigin, patch = {}) {
+      if (patch.darkenPages !== undefined) {
+        this.defaultShields.darkenPages = Boolean(patch.darkenPages);
+      }
       const origin = normalizeOrigin(urlOrOrigin);
-      if (!origin) return this.getDefaultShields();
+      if (!origin) {
+        if (patch.darkenPages !== undefined) this.save();
+        return { ...this.getDefaultShields(), siteDarkMode: 'auto' };
+      }
       const prev = this.originShields[origin] || {};
       const next = { ...prev };
       for (const k of ['shieldsEnabled', 'blockAdsTrackers', 'blockPopups', 'isolateThirdParty']) {

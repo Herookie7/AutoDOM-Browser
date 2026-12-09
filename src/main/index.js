@@ -176,12 +176,14 @@ function getTabSiteDarkOverride(tab) {
 }
 
 function getTabDarkMode(tab) {
-  if (!tab) return getAppTheme();
+  const ds = browserDataStore ? browserDataStore.getDefaultShields() : null;
+  const effectiveTheme = ds && ds.darkenPages === false ? 'off' : getAppTheme();
+  if (!tab) return effectiveTheme;
   if (tab.isPrivate) {
-    return ['off', 'dark', 'amoled'].includes(tab.privateDarkMode) ? tab.privateDarkMode : getAppTheme();
+    return ['off', 'dark', 'amoled'].includes(tab.privateDarkMode) ? tab.privateDarkMode : effectiveTheme;
   }
   const sh = browserDataStore ? browserDataStore.getShieldsForOrigin(tab.url) : null;
-  return (sh && sh.darkMode) || getAppTheme();
+  return (sh && sh.darkMode) || effectiveTheme;
 }
 
 function getShellState() {
@@ -2106,6 +2108,29 @@ function registerIpcHandlers() {
     if (downloadEngine) return downloadEngine.cancel(id);
     return browserDataStore.deleteDownload(id);
   });
+  ipcMain.handle('browser:downloads-delete-file', async (_e, id) => {
+    if (downloadEngine && typeof downloadEngine.deleteFile === 'function') {
+      return downloadEngine.deleteFile(id);
+    }
+    const rec = browserDataStore.listDownloads().find((d) => d.id === id);
+    let deleted = false;
+    if (rec && rec.savePath && fs.existsSync(rec.savePath)) {
+      try {
+        await fs.promises.unlink(rec.savePath);
+        deleted = true;
+      } catch (err) {
+        return { ok: false, deleted: false, error: err?.message || 'Delete failed' };
+      }
+    }
+    const removedRecord = browserDataStore.deleteDownload(id);
+    return {
+      ok: true,
+      deleted,
+      missing: !deleted,
+      removedRecord,
+      message: deleted ? `Deleted ${rec?.filename || 'file'} from device` : 'File already missing; removed entry',
+    };
+  });
   ipcMain.handle('browser:downloads-clear', () => browserDataStore.clearDownloads());
 
   ipcMain.handle('browser:page-files-list', () => {
@@ -2144,7 +2169,13 @@ function registerIpcHandlers() {
         siteDarkMode: getTabSiteDarkOverride(activeTab),
       };
     }
-    if (activeTab) {
+    if (patch && patch.darkenPages !== undefined) {
+      for (const t of tabs.values()) {
+        if (t && t.view && !t.view.webContents.isDestroyed()) {
+          await applyViewportMode(t);
+        }
+      }
+    } else if (activeTab) {
       await syncShieldsCosmetic(activeTab);
       if (patch && patch.darkMode !== undefined) await applyViewportMode(activeTab);
     }

@@ -408,6 +408,111 @@ class AndroidDownloadEngine(
         return ok
     }
 
+    fun deleteDownloadFile(id: String): JSONObject {
+        val run = activeRuns.remove(id)
+        if (run != null) {
+            run.cancelled.set(true)
+            run.paused.set(false)
+            controlExecutor.execute {
+                synchronized(run.connections) {
+                    run.connections.forEach { try { it.disconnect() } catch (_: Exception) {} }
+                }
+            }
+        }
+        val rec = store.getDownload(id) ?: return JSONObject()
+            .put("ok", false)
+            .put("deleted", false)
+            .put("missing", true)
+            .put("removedRecord", false)
+            .put("message", "Download entry not found")
+
+        val filename = rec.optString("filename").ifBlank { "file" }
+        val savePath = rec.optString("savePath").trim()
+        val mediaUriStr = rec.optString("mediaStoreUri").trim()
+        var existedLocal = false
+        var deletedLocal = false
+        var deleteFailed = false
+        var deletedMediaCount = 0
+
+        if (savePath.isNotEmpty()) {
+            try { File("$savePath.part").delete() } catch (_: Exception) {}
+            val f = File(savePath)
+            if (f.exists()) {
+                existedLocal = true
+                deletedLocal = try { f.delete() } catch (_: Exception) { false }
+                if (!deletedLocal && f.exists()) {
+                    deleteFailed = true
+                }
+            }
+        }
+
+        // Remove cached preview thumbnail if generated
+        try {
+            val thumbFile = File(File(context.cacheDir, "dl_thumbs"), "dl_${id.replace(Regex("[^a-zA-Z0-9_-]"), "")}.jpg")
+            if (thumbFile.exists()) thumbFile.delete()
+        } catch (_: Exception) {}
+
+        // Delete exported copy from Android MediaStore (Scoped Storage Q+)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            if (mediaUriStr.isNotEmpty()) {
+                try {
+                    deletedMediaCount += context.contentResolver.delete(Uri.parse(mediaUriStr), null, null)
+                } catch (_: Exception) {
+                    // Fallback to filename query below if URI cannot be removed directly
+                }
+            }
+            if (deletedMediaCount == 0 && filename.isNotEmpty()) {
+                try {
+                    val proj = arrayOf(MediaStore.Downloads._ID)
+                    val sel = "${MediaStore.Downloads.DISPLAY_NAME} = ?"
+                    context.contentResolver.query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        proj,
+                        sel,
+                        arrayOf(filename),
+                        null
+                    )?.use { cursor ->
+                        while (cursor.moveToNext()) {
+                            val rowId = cursor.getLong(0)
+                            val rowUri = Uri.withAppendedPath(MediaStore.Downloads.EXTERNAL_CONTENT_URI, rowId.toString())
+                            try {
+                                deletedMediaCount += context.contentResolver.delete(rowUri, null, null)
+                            } catch (_: SecurityException) {
+                                // Ignore items owned by another app under scoped storage
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        if (deleteFailed && deletedMediaCount == 0) {
+            return JSONObject()
+                .put("ok", false)
+                .put("deleted", false)
+                .put("missing", false)
+                .put("removedRecord", false)
+                .put("error", "Permission denied or file in use; could not delete $filename")
+        }
+
+        val removedRecord = store.deleteDownload(id)
+        onUpdated(store.listDownloads())
+        val deletedAny = deletedLocal || deletedMediaCount > 0
+        val wasMissing = !existedLocal && deletedMediaCount == 0
+        val message = when {
+            deletedAny -> "Deleted $filename from device"
+            wasMissing -> "$filename was already missing from storage; removed entry"
+            else -> "Removed $filename from list"
+        }
+        return JSONObject()
+            .put("ok", true)
+            .put("deleted", deletedAny)
+            .put("missing", wasMissing)
+            .put("removedRecord", removedRecord)
+            .put("message", message)
+    }
+
     private fun runWorker(
         id: String,
         referer: String,
@@ -435,7 +540,7 @@ class AndroidDownloadEngine(
                 val targetFile = File(rec.getString("savePath"))
                 targetFile.parentFile?.mkdirs()
                 targetFile.writeBytes(bytes)
-                exportToPublicMediaStore(targetFile, rec.optString("mimeType"))
+                val mediaUri = exportToPublicMediaStore(targetFile, rec.optString("mimeType"))
                 val thumbUri = generateThumbnailUri(id, targetFile, rec.optString("mimeType"))
                 val singlePart = computeSmartParts(bytes.size.toLong(), false).apply {
                     getJSONObject(0).put("downloaded", bytes.size.toLong()).put("done", true)
@@ -451,7 +556,10 @@ class AndroidDownloadEngine(
                         .put("speedBps", 0L)
                         .put("state", "completed")
                         .put("error", "")
-                        .apply { if (thumbUri.isNotEmpty()) put("thumbnailUrl", thumbUri) }
+                        .apply {
+                            if (mediaUri.isNotEmpty()) put("mediaStoreUri", mediaUri)
+                            if (thumbUri.isNotEmpty()) put("thumbnailUrl", thumbUri)
+                        }
                 )
                 onUpdated(store.listDownloads())
                 onToast("Downloaded ${targetFile.name}", false)
@@ -663,7 +771,7 @@ class AndroidDownloadEngine(
                 partFile.renameTo(targetFile)
             }
 
-            exportToPublicMediaStore(targetFile, resolvedMime)
+            val mediaUri = exportToPublicMediaStore(targetFile, resolvedMime)
             val thumbUri = generateThumbnailUri(id, targetFile, resolvedMime)
 
             val finalTotal = if (resolvedTotal > 0L) resolvedTotal else receivedTotal.get()
@@ -678,7 +786,10 @@ class AndroidDownloadEngine(
                     .put("speedBps", 0L)
                     .put("state", "completed")
                     .put("error", "")
-                    .apply { if (thumbUri.isNotEmpty()) put("thumbnailUrl", thumbUri) }
+                    .apply {
+                        if (mediaUri.isNotEmpty()) put("mediaStoreUri", mediaUri)
+                        if (thumbUri.isNotEmpty()) put("thumbnailUrl", thumbUri)
+                    }
             )
             onUpdated(store.listDownloads())
             onToast("Downloaded ${targetFile.name}", false)
@@ -704,23 +815,25 @@ class AndroidDownloadEngine(
         }
     }
 
-    private fun exportToPublicMediaStore(file: File, mimeType: String) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !file.exists()) return
-        try {
+    private fun exportToPublicMediaStore(file: File, mimeType: String): String {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || !file.exists()) return ""
+        return try {
             val values = ContentValues().apply {
                 put(MediaStore.Downloads.DISPLAY_NAME, file.name)
                 put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
                 put(MediaStore.Downloads.IS_PENDING, 1)
             }
-            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return
+            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values) ?: return ""
             context.contentResolver.openOutputStream(uri)?.use { out ->
                 FileInputStream(file).use { inp -> inp.copyTo(out) }
             }
             values.clear()
             values.put(MediaStore.Downloads.IS_PENDING, 0)
             context.contentResolver.update(uri, values, null, null)
+            uri.toString()
         } catch (_: Exception) {
             // App-private downloads dir still keeps file accessible via DownloadFileProvider
+            ""
         }
     }
 

@@ -5,6 +5,7 @@
 
   const els = {
     chromeHeader: document.getElementById('chrome-header'),
+    tabStrip: document.querySelector('.tab-strip'),
     tabsList: document.getElementById('tabs-list'),
     btnNewTab: document.getElementById('btn-new-tab'),
     btnNewPrivateTop: document.getElementById('btn-new-private-top'),
@@ -19,6 +20,7 @@
     shieldsCountBadge: document.getElementById('shields-count-badge'),
     urlForm: document.getElementById('url-form'),
     urlInput: document.getElementById('url-input'),
+    btnUrlClear: document.getElementById('btn-url-clear'),
     urlOriginBadge: document.getElementById('url-origin-badge'),
     btnBookmarkStar: document.getElementById('btn-bookmark-star'),
     btnTabSwitcher: document.getElementById('btn-tab-switcher'),
@@ -118,6 +120,7 @@
     chkShieldAds: document.getElementById('chk-shield-ads'),
     chkShieldPopups: document.getElementById('chk-shield-popups'),
     chkShieldCookies: document.getElementById('chk-shield-cookies'),
+    chkDarkenPages: document.getElementById('chk-darken-pages'),
     appThemeBtns: Array.from(document.querySelectorAll('.app-theme-btn')),
     darkModeBtns: Array.from(document.querySelectorAll('.dark-mode-btn')),
     btnShieldZap: document.getElementById('btn-shield-zap'),
@@ -307,6 +310,7 @@ for (const row of autodom.data) {
         els.mobileThumbBar.append(
           els.btnBack,
           els.btnForward,
+          els.btnNewTab,
           els.btnImmersive,
           els.btnInspect,
           els.btnKillSwitch,
@@ -324,6 +328,9 @@ for (const row of autodom.data) {
       }
     } else {
       if (lastViewportIsMobile === true) {
+        if (els.tabStrip && els.btnNewTab && els.btnNewPrivateTop) {
+          els.tabStrip.insertBefore(els.btnNewTab, els.btnNewPrivateTop);
+        }
         if (els.chromeNavControls) {
           els.chromeNavControls.prepend(els.btnBack, els.btnForward);
         }
@@ -413,6 +420,16 @@ for (const row of autodom.data) {
     const u = String(url || '').trim();
     if (!u || u === 'autodom://home' || u === 'autodom://start' || u === 'about:blank') return true;
     return /^file:.*\/renderer\/start\.html(\?|#|$)/i.test(u);
+  }
+
+  function getHttpOrigin(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || '').trim());
+      if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
+    } catch {
+      // ignore
+    }
+    return '';
   }
 
   function updateOriginBadge(url, activeTab = null) {
@@ -714,7 +731,7 @@ for (const row of autodom.data) {
     const [folders, list] = await Promise.all([
       api.listFolders ? api.listFolders() : Promise.resolve(['General', 'Portals']),
       api.listBookmarks({
-        folder: activeBookmarkFolder === 'All' ? null : activeBookmarkFolder,
+        folder: activeBookmarkFolder === 'All' ? 'All' : activeBookmarkFolder,
         query: els.bmSearch?.value || '',
       }),
     ]);
@@ -956,7 +973,7 @@ for (const row of autodom.data) {
           ${thumbHtml}
           <div class="dl-media-main">
             <div class="item-top">
-              <span class="item-title">${escapeHtml(d.filename)}</span>
+              <span class="item-title dl-title-ellipsis">${escapeHtml(d.filename)}</span>
               <div class="btn-row-tight">
                 ${partsTag}
                 <span class="type-tag ${d.state === 'completed' ? 'req' : ''}">${escapeHtml(d.state)}</span>
@@ -967,7 +984,7 @@ for (const row of autodom.data) {
               <span>${escapeHtml(sizeText)}${speedText ? ` · <strong>${escapeHtml(speedText)}</strong>` : ''}</span>
               <span>${total > 0 || d.state === 'completed' ? `${pct}%` : ''}</span>
             </div>
-            <div class="item-sub">${escapeHtml(d.savePath || d.url)}</div>
+            <div class="pf-sub-ellipsis" title="${escapeHtml(d.savePath || d.url)}">${escapeHtml(d.savePath || d.url)}</div>
             ${d.error ? `<div class="item-sub" style="color:#dc2626;">${escapeHtml(d.error)}</div>` : ''}
           </div>
         </div>
@@ -978,6 +995,7 @@ for (const row of autodom.data) {
           ${d.state === 'completed' && api.openDownload ? '<button class="btn btn-xs btn-primary open-dl-btn" type="button">Open</button>' : ''}
           ${d.state === 'completed' && api.shareDownload ? '<button class="btn btn-xs btn-secondary share-dl-btn" type="button">Share</button>' : ''}
           ${d.state === 'completed' && api.showDownloadInFolder ? '<button class="btn btn-xs btn-secondary folder-dl-btn" type="button">Folder</button>' : ''}
+          ${(d.state === 'completed' || d.savePath || d.mediaStoreUri) && api.deleteDownloadFile ? '<button class="btn btn-xs btn-danger del-file-dl-btn" type="button">Delete File</button>' : ''}
           <button class="btn btn-xs btn-secondary del-dl-btn" type="button">Remove</button>
         </div>
       `;
@@ -993,9 +1011,36 @@ for (const row of autodom.data) {
       if (shareBtn) shareBtn.addEventListener('click', () => api.shareDownload(d.id));
       const folderBtn = card.querySelector('.folder-dl-btn');
       if (folderBtn) folderBtn.addEventListener('click', () => api.showDownloadInFolder(d.id));
+      const delFileBtn = card.querySelector('.del-file-dl-btn');
+      if (delFileBtn) {
+        let armTimer = null;
+        delFileBtn.addEventListener('click', async () => {
+          if (delFileBtn.dataset.armed !== '1') {
+            delFileBtn.dataset.armed = '1';
+            delFileBtn.textContent = 'Confirm Delete?';
+            clearTimeout(armTimer);
+            armTimer = setTimeout(() => {
+              if (delFileBtn.isConnected) {
+                delFileBtn.dataset.armed = '0';
+                delFileBtn.textContent = 'Delete File';
+              }
+            }, 4000);
+            showToast(`Tap "Confirm Delete?" again to remove ${d.filename} from device`);
+            return;
+          }
+          clearTimeout(armTimer);
+          delFileBtn.disabled = true;
+          const res = await api.deleteDownloadFile(d.id);
+          await refreshDownloads();
+          if (res && res.error) showToast(res.error, true);
+          else if (res && res.message) showToast(res.message);
+          else showToast(`Deleted ${d.filename} from device`);
+        });
+      }
       card.querySelector('.del-dl-btn').addEventListener('click', async () => {
         await api.deleteDownload(d.id);
         await refreshDownloads();
+        showToast('Removed from Downloads list');
       });
       els.dlList.appendChild(card);
       bindCardThumbnail(card, d);
@@ -1097,16 +1142,12 @@ for (const row of autodom.data) {
           <input type="checkbox" class="pf-item-chk" ${checked ? 'checked' : ''} aria-label="Select file" />
           ${thumbHtml}
           <div class="pf-media-main">
-            <div class="item-top">
-              <div class="pf-item-head">
-                <span class="item-title">${escapeHtml(f.filename || f.label)}</span>
-              </div>
-              <div class="btn-row-tight">
-                <span class="type-tag">.${escapeHtml((f.ext || 'file').toUpperCase())}</span>
-                <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
-              </div>
-            </div>
+            <span class="pf-title-ellipsis" title="${escapeHtml(f.filename || f.label)}">${escapeHtml(f.filename || f.label)}</span>
             <div class="pf-sub-ellipsis" title="${escapeHtml(subText)}">${escapeHtml(subText)}</div>
+            <div class="pf-card-actions">
+              <span class="type-tag">.${escapeHtml((f.ext || 'file').toUpperCase())}</span>
+              <button class="btn btn-xs btn-primary pf-one-dl-btn" type="button">Download</button>
+            </div>
           </div>
         </div>
       `;
@@ -1151,6 +1192,7 @@ for (const row of autodom.data) {
     els.chkShieldAds.checked = s.blockAdsTrackers !== false;
     els.chkShieldPopups.checked = s.blockPopups !== false;
     els.chkShieldCookies.checked = s.isolateThirdParty !== false;
+    if (els.chkDarkenPages) els.chkDarkenPages.checked = s.darkenPages !== false;
     const blocked = shellState?.activeTab?.blockedCount || 0;
     const popBlocked = shellState?.activeTab?.blockedPopupsCount || 0;
     els.shieldBlockedStats.textContent = `${blocked} trackers · ${popBlocked} pop-ups`;
@@ -1586,6 +1628,8 @@ for (const row of autodom.data) {
     }
   }
 
+  let lastAutoVaultOrigin = '';
+
   async function refreshVault() {
     if (!api.listCredentials) return;
     const [creds, settings] = await Promise.all([
@@ -1597,14 +1641,13 @@ for (const row of autodom.data) {
     els.chkAutofillSingle.checked = Boolean(settings.autoFillSingle);
     els.vaultCountBadge.textContent = String((creds || []).length);
 
-    let activeOrigin = '';
-    try {
-      if (shellState?.activeTab?.url) activeOrigin = new URL(shellState.activeTab.url).origin;
-    } catch {
-      // ignore
-    }
-    if (activeOrigin && document.activeElement !== els.vaultOrigin && !els.vaultOrigin.value) {
-      els.vaultOrigin.value = activeOrigin;
+    const activeOrigin = getHttpOrigin(shellState?.activeTab?.url);
+    if (document.activeElement !== els.vaultOrigin) {
+      const curVal = els.vaultOrigin.value.trim();
+      if (!curVal || curVal === 'file://' || curVal.startsWith('file://') || curVal === lastAutoVaultOrigin) {
+        els.vaultOrigin.value = activeOrigin;
+        lastAutoVaultOrigin = activeOrigin;
+      }
     }
 
     if (!creds || !creds.length) {
@@ -1711,6 +1754,7 @@ for (const row of autodom.data) {
       if (document.activeElement !== els.urlInput) {
         els.urlInput.value = isInternalStartPage(state.activeTab.url) ? '' : (state.activeTab.url || '');
       }
+      syncUrlClearBtn();
       if (els.chromeHeader) {
         els.chromeHeader.classList.toggle('is-private', Boolean(state.activeTab.isPrivate));
       }
@@ -2028,11 +2072,90 @@ for (const row of autodom.data) {
     if (activeTabSummary?.isLoading && api.stopLoading) api.stopLoading();
     else api.reload();
   });
+  let urlJustFocused = false;
+  let urlFocusedAt = 0;
+  function syncUrlClearBtn() {
+    if (!els.btnUrlClear || !els.urlInput) return;
+    const show = document.activeElement === els.urlInput && Boolean(els.urlInput.value);
+    els.btnUrlClear.classList.toggle('hidden', !show);
+  }
+  function selectAllUrlInput() {
+    if (!els.urlInput) return;
+    try {
+      els.urlInput.select();
+      if (typeof els.urlInput.setSelectionRange === 'function') {
+        els.urlInput.setSelectionRange(0, els.urlInput.value.length);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (els.urlInput) {
+    const armUrlFocusSelect = () => {
+      if (document.activeElement !== els.urlInput) {
+        urlJustFocused = true;
+        urlFocusedAt = Date.now();
+      }
+    };
+    els.urlInput.addEventListener('pointerdown', armUrlFocusSelect);
+    els.urlInput.addEventListener('mousedown', armUrlFocusSelect);
+    els.urlInput.addEventListener('focus', () => {
+      urlJustFocused = true;
+      urlFocusedAt = Date.now();
+      syncUrlClearBtn();
+      selectAllUrlInput();
+      requestAnimationFrame(() => {
+        if (document.activeElement === els.urlInput && urlJustFocused) {
+          selectAllUrlInput();
+        }
+      });
+      setTimeout(() => {
+        if (document.activeElement === els.urlInput && urlJustFocused) {
+          selectAllUrlInput();
+        }
+      }, 25);
+    });
+    els.urlInput.addEventListener('mouseup', (e) => {
+      if (urlJustFocused || Date.now() - urlFocusedAt < 250) {
+        e.preventDefault();
+        selectAllUrlInput();
+      }
+    });
+    els.urlInput.addEventListener('click', () => {
+      if (urlJustFocused || Date.now() - urlFocusedAt < 250) {
+        urlJustFocused = false;
+        selectAllUrlInput();
+      }
+    });
+    els.urlInput.addEventListener('input', () => {
+      urlJustFocused = false;
+      urlFocusedAt = 0;
+      syncUrlClearBtn();
+    });
+    els.urlInput.addEventListener('blur', () => {
+      urlJustFocused = false;
+      urlFocusedAt = 0;
+      syncUrlClearBtn();
+    });
+  }
+  if (els.btnUrlClear) {
+    els.btnUrlClear.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+    });
+    els.btnUrlClear.addEventListener('click', () => {
+      els.urlInput.value = '';
+      urlJustFocused = false;
+      syncUrlClearBtn();
+      els.urlInput.focus();
+    });
+  }
+
   els.btnHome.addEventListener('click', () => api.navigate('autodom://home'));
   els.urlForm.addEventListener('submit', (e) => {
     e.preventDefault();
     api.navigate(els.urlInput.value);
     els.urlInput.blur();
+    syncUrlClearBtn();
   });
 
   if (els.btnShields) {
@@ -2219,12 +2342,11 @@ for (const row of autodom.data) {
       }
     }
     switchDrawerPanel('logins');
-    try {
-      if (shellState?.activeTab?.url) {
-        els.vaultOrigin.value = new URL(shellState.activeTab.url).origin;
-      }
-    } catch {
-      // ignore
+    const httpOrigin = getHttpOrigin(shellState?.activeTab?.url);
+    if (httpOrigin) {
+      els.vaultOrigin.value = httpOrigin;
+    } else if (els.vaultOrigin.value === 'file://') {
+      els.vaultOrigin.value = '';
     }
     await refreshVault();
   });
@@ -2249,7 +2371,7 @@ for (const row of autodom.data) {
 
   els.btnVaultSave.addEventListener('click', async () => {
     try {
-      const origin = els.vaultOrigin.value.trim() || shellState?.activeTab?.url || '';
+      const origin = els.vaultOrigin.value.trim() || getHttpOrigin(shellState?.activeTab?.url) || '';
       const saved = await api.saveCredential({
         origin,
         username: els.vaultUsername.value.trim(),
@@ -2752,6 +2874,16 @@ for (const row of autodom.data) {
   };
   for (const chk of [els.chkShieldEnabled, els.chkShieldAds, els.chkShieldPopups, els.chkShieldCookies]) {
     if (chk) chk.addEventListener('change', updateSiteShields);
+  }
+  if (els.chkDarkenPages) {
+    els.chkDarkenPages.addEventListener('change', async () => {
+      if (!api.setShields) return;
+      await api.setShields(shellState?.activeTab?.url || '', {
+        darkenPages: els.chkDarkenPages.checked,
+      });
+      await refreshShields();
+      showToast(els.chkDarkenPages.checked ? 'Darken Pages enabled for bright sites' : 'Darken Pages disabled (chrome dark only)');
+    });
   }
   if (els.btnShieldOpenPrivate) {
     els.btnShieldOpenPrivate.addEventListener('click', () => {

@@ -41,6 +41,15 @@
     html[${DARK_ATTR}] #__autodom-host {
       filter: invert(1) hue-rotate(180deg) !important;
     }
+    html[${DARK_ATTR}]:has(:fullscreen),
+    html[${DARK_ATTR}]:has(:-webkit-full-screen),
+    html[${DARK_ATTR}].autodom-has-fullscreen,
+    html[${DARK_ATTR}]:has(:fullscreen) video,
+    html[${DARK_ATTR}]:has(:-webkit-full-screen) video,
+    html[${DARK_ATTR}].autodom-has-fullscreen video {
+      filter: none !important;
+      background-color: #000000 !important;
+    }
     html[${DARK_ATTR}] input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
     html[${DARK_ATTR}] select,
     html[${DARK_ATTR}] textarea {
@@ -330,6 +339,9 @@
 
   function applyFitMobile(doc = document, options = {}) {
     if (!doc || !doc.documentElement) return { applied: false };
+    if (doc.fullscreenElement || doc.webkitFullscreenElement) {
+      return { applied: false, skippedFullscreen: true };
+    }
 
     const meta = saveOriginalViewportMeta(doc);
     if (meta) {

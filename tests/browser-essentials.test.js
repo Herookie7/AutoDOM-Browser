@@ -198,3 +198,32 @@ test('BrowserDataStore normalizes bookmark group casing, lists defaults + custom
   assert.equal(store.listBookmarks({ folder: 'Work Docs' }).length, 1);
   assert.equal(store.listBookmarks({ folder: 'All' }).length, 2);
 });
+
+test('BrowserDataStore supports global darkenPages toggle while preserving per-site overrides', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-darken-'));
+  const store = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
+
+  store.setAppTheme('dark');
+  assert.equal(store.getDefaultShields().darkenPages, true);
+  assert.equal(store.getShieldsForOrigin('https://bright.example.com/').darkMode, 'dark');
+
+  // Disabling global darkenPages keeps browser chrome Dark while leaving bright sites light unless overridden
+  store.setShieldsForOrigin('', { darkenPages: false });
+  assert.equal(store.getAppTheme(), 'dark');
+  assert.equal(store.getDefaultShields().darkenPages, false);
+  assert.equal(store.getShieldsForOrigin('https://bright.example.com/').darkenPages, false);
+  assert.equal(store.getShieldsForOrigin('https://bright.example.com/').darkMode, 'off');
+
+  // Explicit per-site override still works when global darkenPages is off
+  store.setShieldsForOrigin('https://forced.example.com/', { darkMode: 'amoled' });
+  assert.equal(store.getShieldsForOrigin('https://forced.example.com/').darkMode, 'amoled');
+
+  // Persisted across reload
+  const reloaded = new BrowserDataStore(path.join(tmpDir, 'browser-data.json'));
+  assert.equal(reloaded.getShieldsForOrigin('https://bright.example.com/').darkMode, 'off');
+  assert.equal(reloaded.getShieldsForOrigin('https://forced.example.com/').darkMode, 'amoled');
+
+  // Re-enabling darkenPages resumes dark mode on auto sites
+  reloaded.updateDefaultShields({ darkenPages: true });
+  assert.equal(reloaded.getShieldsForOrigin('https://bright.example.com/').darkMode, 'dark');
+});

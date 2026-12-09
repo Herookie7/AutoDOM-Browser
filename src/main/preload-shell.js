@@ -47,6 +47,7 @@ contextBridge.exposeInMainWorld('autodomShell', {
   shareDownload: (id) => ipcRenderer.invoke('browser:downloads-share', id),
   showDownloadInFolder: (id) => ipcRenderer.invoke('browser:downloads-folder', id),
   deleteDownload: (id) => ipcRenderer.invoke('browser:downloads-delete', id),
+  deleteDownloadFile: (id) => ipcRenderer.invoke('browser:downloads-delete-file', id),
   clearDownloads: () => ipcRenderer.invoke('browser:downloads-clear'),
 
   listPageFiles: () => ipcRenderer.invoke('browser:page-files-list'),

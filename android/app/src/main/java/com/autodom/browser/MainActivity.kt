@@ -19,6 +19,7 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowInsets
 import android.view.WindowInsetsController
+import android.view.WindowManager
 import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
@@ -229,9 +230,11 @@ class MainActivity : Activity() {
             if ((r - l) != (or - ol) || (b - t) != (ob - ot)) {
                 uiHandler.post {
                     updateLayoutBounds()
-                    activeTabId?.let { tabs[it] }?.let {
-                        applyViewportMode(it)
-                        syncChromePillForTab(it)
+                    if (customFullscreenView == null) {
+                        activeTabId?.let { tabs[it] }?.let {
+                            applyViewportMode(it)
+                            syncChromePillForTab(it)
+                        }
                     }
                 }
             }
@@ -473,9 +476,11 @@ class MainActivity : Activity() {
     }
 
     private fun getTabDarkMode(tab: TabState?): String {
-        if (tab == null) return getAppTheme()
-        if (tab.isPrivate) return tab.privateDarkMode?.takeIf { it in listOf("off", "dark", "amoled") } ?: getAppTheme()
-        return browserDataStore.getShieldsForOrigin(tab.url).optString("darkMode", getAppTheme())
+        val darkenEnabled = browserDataStore.getDefaultShields().optBoolean("darkenPages", true)
+        val defaultPageDark = if (darkenEnabled) getAppTheme() else "off"
+        if (tab == null) return defaultPageDark
+        if (tab.isPrivate) return tab.privateDarkMode?.takeIf { it in listOf("off", "dark", "amoled") } ?: defaultPageDark
+        return browserDataStore.getShieldsForOrigin(tab.url).optString("darkMode", defaultPageDark)
     }
 
     private fun appendThemeQueryIfStartUrl(rawUrl: String): String {
@@ -653,12 +658,22 @@ class MainActivity : Activity() {
         customViewCallback = callback
         (view.parent as? ViewGroup)?.removeView(view)
         fullscreenContainer.removeAllViews()
+        view.visibility = View.VISIBLE
         fullscreenContainer.addView(
             view,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
+        shellWebView.visibility = View.INVISIBLE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        activeTabId?.let { tabs[it]?.webView }?.evaluateJavascript(
+            "document.documentElement && document.documentElement.classList.add('autodom-has-fullscreen');",
+            null
+        )
         fullscreenContainer.visibility = View.VISIBLE
         fullscreenContainer.bringToFront()
+        fullscreenContainer.requestLayout()
+        view.requestFocus()
+        updateLayoutBounds()
         setFullscreenSystemUi(true)
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR
     }
@@ -673,10 +688,22 @@ class MainActivity : Activity() {
         }
         fullscreenContainer.removeAllViews()
         fullscreenContainer.visibility = View.GONE
+        shellWebView.visibility = View.VISIBLE
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        activeTabId?.let { tabs[it] }?.let { active ->
+            active.webView?.evaluateJavascript(
+                "document.documentElement && document.documentElement.classList.remove('autodom-has-fullscreen');",
+                null
+            )
+        }
         requestedOrientation = preFullscreenOrientation
         setFullscreenSystemUi(false)
         try { cb?.onCustomViewHidden() } catch (_: Exception) {}
         updateLayoutBounds()
+        activeTabId?.let { tabs[it] }?.let { active ->
+            applyViewportMode(active)
+            syncChromePillForTab(active)
+        }
     }
 
     private fun recordBlockedTracker(tab: TabState, requestUrl: String): Boolean {
@@ -814,6 +841,23 @@ class MainActivity : Activity() {
     }
 
     private fun updateLayoutBounds(animateChrome: Boolean = false) {
+        if (customFullscreenView != null) {
+            chromeAnimator?.cancel()
+            chromeAnimator = null
+            pageContainer.visibility = View.VISIBLE
+            pageContainer.layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ).apply {
+                topMargin = 0
+                bottomMargin = 0
+            }
+            for (tab in tabs.values) {
+                tab.webView?.visibility = if (tab.id == activeTabId) View.VISIBLE else View.GONE
+            }
+            fullscreenContainer.bringToFront()
+            return
+        }
         val density = resources.displayMetrics.density
         val hideChrome = (immersiveMode || chromeAutoHidden) && !drawerOpen && !overlayOpen
         val topPx = if (hideChrome) 0 else Math.round(chromeHeightDp * density)
@@ -1003,6 +1047,9 @@ class MainActivity : Activity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                if (tab.id == activeTabId && customFullscreenView != null) {
+                    uiHandler.post { exitVideoFullscreen() }
+                }
                 tab.isLoading = true
                 if (url != null) tab.url = url
                 tab.navigatedDuringRun = true
@@ -2539,10 +2586,12 @@ class MainActivity : Activity() {
                         }
                         "browser:bookmarks-list" -> {
                             val obj = JSONObject(payload ?: "{}")
+                            val folderArg = if (obj.isNull("folder")) null else obj.optString("folder", "")
+                            val queryArg = if (obj.isNull("query")) "" else obj.optString("query", "")
                             resolveShellRequest(
                                 reqId,
                                 null,
-                                browserDataStore.listBookmarks(obj.optString("folder"), obj.optString("query")).toString()
+                                browserDataStore.listBookmarks(folderArg, queryArg).toString()
                             )
                         }
                         "browser:bookmarks-folders" -> resolveShellRequest(reqId, null, browserDataStore.listFolders().toString())
@@ -2686,6 +2735,10 @@ class MainActivity : Activity() {
                             val id = JSONObject("{\"v\":$payload}").optString("v")
                             resolveShellRequest(reqId, null, downloadEngine.cancel(id).toString())
                         }
+                        "browser:downloads-delete-file" -> {
+                            val id = JSONObject("{\"v\":$payload}").optString("v")
+                            resolveShellRequest(reqId, null, downloadEngine.deleteDownloadFile(id).toString())
+                        }
                         "browser:downloads-clear" -> {
                             browserDataStore.clearDownloads()
                             resolveShellRequest(reqId, null, "true")
@@ -2726,10 +2779,19 @@ class MainActivity : Activity() {
                                 next.put("darkMode", getTabDarkMode(activeTab))
                                 next.put("siteDarkMode", getTabSiteDarkOverride(activeTab))
                             }
-                            activeTab?.let {
-                                applyPageWebSettings(it)
-                                syncShieldsCosmetic(it)
-                                if (patch.has("darkMode")) applyViewportMode(it)
+                            if (patch.has("darkenPages")) {
+                                for (t in tabs.values) {
+                                    if (t.webView != null && !t.isSleeping) {
+                                        applyPageWebSettings(t)
+                                        applyViewportMode(t)
+                                    }
+                                }
+                            } else {
+                                activeTab?.let {
+                                    applyPageWebSettings(it)
+                                    syncShieldsCosmetic(it)
+                                    if (patch.has("darkMode")) applyViewportMode(it)
+                                }
                             }
                             emitStateUpdate()
                             resolveShellRequest(reqId, null, next.toString())

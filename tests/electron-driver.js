@@ -443,7 +443,7 @@ async function runElectronSelfTest(ctx) {
       const barRect = document.getElementById('mobile-thumb-bar').getBoundingClientRect();
       const ids = [
         'btn-shields', 'btn-reload', 'btn-tab-switcher', 'btn-browser-menu',
-        'btn-back', 'btn-forward', 'btn-immersive', 'btn-inspect', 'btn-kill-switch', 'btn-toggle-drawer'
+        'btn-back', 'btn-forward', 'btn-new-tab', 'btn-immersive', 'btn-inspect', 'btn-kill-switch', 'btn-toggle-drawer'
       ];
       const rects = ids.map((id) => {
         const r = document.getElementById(id).getBoundingClientRect();
@@ -1748,6 +1748,274 @@ async function runElectronSelfTest(ctx) {
     );
   } finally {
     await new Promise((r) => stage16Server.close(r));
+  }
+
+  console.log('[E2E] 17. Verifying URL full-select + clear button, front-and-center + New Tab, Delete File vs Remove, Page Files 360px layout, Logins non-file:// origin & Darken Pages...');
+  // A. Address bar select-all on tap/click + Clear button
+  await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const inp = document.getElementById('url-input');
+      inp.blur();
+      inp.value = 'https://portal.example.edu/some/long/path?tab=1';
+      inp.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true }));
+      inp.focus();
+      if (!document.hasFocus()) {
+        inp.dispatchEvent(new FocusEvent('focus', { bubbles: false }));
+      }
+      inp.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true }));
+      inp.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+    })();
+  `);
+  const urlSelState = await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(`
+        (() => {
+          const inp = document.getElementById('url-input');
+          const clr = document.getElementById('btn-url-clear');
+          if (!inp || !clr || document.activeElement !== inp) return null;
+          if (inp.selectionStart !== 0 || inp.selectionEnd !== inp.value.length) return null;
+          return {
+            len: inp.value.length,
+            start: inp.selectionStart,
+            end: inp.selectionEnd,
+            clearVisible: !clr.classList.contains('hidden'),
+          };
+        })()
+      `),
+    4000,
+    40,
+    'URL full text selected & clear button visible'
+  );
+  assert.equal(urlSelState.start, 0);
+  assert.equal(urlSelState.end, urlSelState.len);
+  assert.equal(urlSelState.clearVisible, true);
+
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-url-clear').click();`);
+  const afterUrlClear = await mainWindow.webContents.executeJavaScript(`
+    ({
+      val: document.getElementById('url-input').value,
+      focused: document.activeElement === document.getElementById('url-input'),
+      clearHidden: document.getElementById('btn-url-clear').classList.contains('hidden'),
+    })
+  `);
+  assert.equal(afterUrlClear.val, '');
+  assert.equal(afterUrlClear.focused, true);
+  assert.equal(afterUrlClear.clearHidden, true);
+
+  // B. Logins #vault-origin never prefills file:// on Start Page
+  const fileStartUrl = require('url').pathToFileURL(path.join(__dirname, '../src/renderer/start.html')).href;
+  const s17StartTab = createTab(fileStartUrl, true);
+  await waitFor(() => !s17StartTab.isLoading && getActiveTab().id === s17StartTab.id, 8000, 50, 'file:// Start Page active');
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-passwords').click();`);
+  await new Promise((r) => setTimeout(r, 150));
+  const vaultValOnStart = await mainWindow.webContents.executeJavaScript(`document.getElementById('vault-origin').value`);
+  assert.equal(vaultValOnStart, '', `Expected blank #vault-origin on file:// Start Page, got "${vaultValOnStart}"`);
+
+  // C. One-tap + New Tab on 360x800 mobile bottom bar + non-overlapping Page Files 360px layout
+  await resizeAndSync(360, 800);
+  await mainWindow.webContents.executeJavaScript(`
+    if (!document.getElementById('automation-drawer').classList.contains('collapsed')) {
+      document.getElementById('btn-sheet-close').click();
+    }
+  `);
+  await new Promise((r) => setTimeout(r, 100));
+  const tabsBeforeTap = await mainWindow.webContents.executeJavaScript(`document.getElementById('tabs-count-num').textContent`);
+  const newTabVisible360 = await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const btn = document.getElementById('btn-new-tab');
+      const r = btn.getBoundingClientRect();
+      return {
+        inBottomBar: btn.parentElement?.id === 'mobile-thumb-bar',
+        w: Math.round(r.width),
+        h: Math.round(r.height),
+        right: Math.round(r.right),
+      };
+    })()
+  `);
+  assert.equal(newTabVisible360.inBottomBar, true);
+  assert.ok(newTabVisible360.w >= 44 && newTabVisible360.h >= 44 && newTabVisible360.right <= 360);
+  await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-new-tab').click();`);
+  await waitFor(
+    () =>
+      mainWindow.webContents.executeJavaScript(
+        `Number(document.getElementById('tabs-count-num').textContent) > ${Number(tabsBeforeTap)}`
+      ),
+    4000,
+    50,
+    'One-tap New Tab created new tab on 360x800 bottom bar'
+  );
+
+  // Page Files long filename layout at 360x800 + Remove vs Delete File check
+  let s17Base = '';
+  const stage17Server = http.createServer((req, res) => {
+    const pathname = (req.url || '/').split('?')[0];
+    if (pathname === '/super-long-semester-examination-consolidated-marks-sheet-2026-final.pdf') {
+      const pdf = Buffer.from('%PDF-1.4\nLONG FILENAME PDF FILE\n');
+      res.writeHead(200, { 'Content-Type': 'application/pdf', 'Content-Length': String(pdf.length) });
+      res.end(pdf);
+      return;
+    }
+    if (pathname === '/secondary-report-archive.csv') {
+      const csv = Buffer.from('id,name\n1,Test\n');
+      res.writeHead(200, { 'Content-Type': 'text/csv', 'Content-Length': String(csv.length) });
+      res.end(csv);
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html><html><head><title>Long Files &amp; Dark Test</title></head><body>
+      <a href="/super-long-semester-examination-consolidated-marks-sheet-2026-final.pdf">
+        super-long-semester-examination-consolidated-marks-sheet-2026-final.pdf
+      </a>
+      <a href="/secondary-report-archive.csv">secondary-report-archive.csv</a>
+    </body></html>`);
+  });
+  await new Promise((r) => stage17Server.listen(0, '127.0.0.1', r));
+  s17Base = `http://127.0.0.1:${stage17Server.address().port}`;
+  try {
+    const s17Tab = getActiveTab();
+    await s17Tab.view.webContents.loadURL(`${s17Base}/`);
+    await waitFor(() => getTabById(s17Tab.id).url.startsWith(s17Base) && !getTabById(s17Tab.id).isLoading, 8000, 60, 's17 page loaded');
+
+    // Prefill http(s) origin in Logins panel works on real site
+    await mainWindow.webContents.executeJavaScript(`
+      document.getElementById('btn-browser-menu').click();
+      document.getElementById('btn-menu-page-files').click();
+    `);
+    const pfLayout360 = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const card = Array.from(document.querySelectorAll('#pf-list .item-card')).find((c) =>
+              c.textContent.includes('super-long-semester-examination')
+            );
+            const dlAllBtn = document.getElementById('btn-pf-download-all');
+            if (!card || !dlAllBtn) return null;
+            const titleEl = card.querySelector('.pf-title-ellipsis');
+            const dlBtn = card.querySelector('.pf-one-dl-btn');
+            const cardRect = card.getBoundingClientRect();
+            const titleRect = titleEl.getBoundingClientRect();
+            const btnRect = dlBtn.getBoundingClientRect();
+            const allRect = dlAllBtn.getBoundingClientRect();
+            return {
+              hasEllipsisClass: Boolean(titleEl),
+              noVerticalOverlap: btnRect.top >= titleRect.bottom - 1,
+              btnFitsInsideCard: btnRect.right <= cardRect.right + 1 && cardRect.right <= window.innerWidth + 1,
+              allBtnFitsViewport: allRect.right <= window.innerWidth + 1,
+              titleTruncated: titleEl.scrollWidth > titleEl.clientWidth || titleRect.right <= cardRect.right,
+            };
+          })()
+        `),
+      5000,
+      60,
+      'Page Files 360px non-overlapping layout verified'
+    );
+    assert.equal(pfLayout360.hasEllipsisClass, true);
+    assert.equal(pfLayout360.noVerticalOverlap, true, 'Download button must not overlap filename on 360px');
+    assert.equal(pfLayout360.btnFitsInsideCard, true, 'Download button must not clip past card/viewport');
+    assert.equal(pfLayout360.allBtnFitsViewport, true, 'Download All button must fit within 360px viewport');
+
+    // Download both files via Page Files, then test Remove (keeps file on disk) vs Delete File (deletes file on disk)
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-pf-download-all').click();`);
+    await waitFor(
+      () => {
+        const list = browserDataStore.listDownloads();
+        const donePdf = list.find((d) => d.state === 'completed' && d.filename.includes('consolidated-marks-sheet'));
+        const doneCsv = list.find((d) => d.state === 'completed' && d.filename.includes('secondary-report'));
+        return donePdf && doneCsv ? { donePdf, doneCsv } : null;
+      },
+      8000,
+      60,
+      'Stage 17 both downloads completed'
+    );
+    const completedList = browserDataStore.listDownloads();
+    const keepRec = completedList.find((d) => d.filename.includes('secondary-report'));
+    const wipeRec = completedList.find((d) => d.filename.includes('consolidated-marks-sheet'));
+    assert.equal(fs.existsSync(keepRec.savePath), true);
+    assert.equal(fs.existsSync(wipeRec.savePath), true);
+
+    await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(
+          `Boolean(document.querySelector('#dl-list .del-dl-btn')) && Boolean(document.querySelector('#dl-list .del-file-dl-btn'))`
+        ),
+      4000,
+      50,
+      'Downloads cards render Remove and Delete File buttons'
+    );
+
+    // Click Remove on secondary-report.csv -> list entry gone, disk file kept!
+    await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const card = Array.from(document.querySelectorAll('#dl-list .item-card')).find((c) => c.dataset.dlId === ${JSON.stringify(keepRec.id)});
+        card.querySelector('.del-dl-btn').click();
+      })();
+    `);
+    await waitFor(() => !browserDataStore.getDownload(keepRec.id), 4000, 50, 'Remove cleared list record');
+    assert.equal(fs.existsSync(keepRec.savePath), true, 'Remove from list MUST NOT delete file from disk');
+
+    // Click Delete File (1st tap arms -> 2nd tap deletes disk file + list record)
+    await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const card = Array.from(document.querySelectorAll('#dl-list .item-card')).find((c) => c.dataset.dlId === ${JSON.stringify(wipeRec.id)});
+        const btn = card.querySelector('.del-file-dl-btn');
+        btn.click();
+        if (btn.textContent !== 'Confirm Delete?') throw new Error('Expected arming confirm text');
+        btn.click();
+      })();
+    `);
+    await waitFor(
+      () => !browserDataStore.getDownload(wipeRec.id) && !fs.existsSync(wipeRec.savePath),
+      5000,
+      50,
+      'Delete File permanently deleted file from disk and removed entry'
+    );
+
+    // Darken Pages global toggle in Shields: chrome stays Dark while webpage returns light when toggled off
+    await mainWindow.webContents.executeJavaScript(`
+      document.querySelector('.app-theme-btn[data-app-theme="dark"]')?.click();
+      document.querySelector('.htab[data-hub="shields"]').click();
+    `);
+    await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`document.documentElement.getAttribute('data-theme') === 'dark'`),
+      4000,
+      50,
+      'Dark app theme activated'
+    );
+    await waitFor(
+      () => s17Tab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark') === 'dark'`),
+      4000,
+      50,
+      'Page darkened when Darken Pages ON'
+    );
+
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('chk-darken-pages').click();`);
+    await waitFor(
+      async () => {
+        const shellDark = await mainWindow.webContents.executeJavaScript(`document.documentElement.getAttribute('data-theme')`);
+        const pageDark = await s17Tab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark')`);
+        return shellDark === 'dark' && pageDark === null;
+      },
+      4000,
+      50,
+      'Darken Pages OFF leaves page bright while keeping dark app chrome'
+    );
+
+    // Re-enable Darken Pages & restore Light mode cleanly
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('chk-darken-pages').click();`);
+    await waitFor(
+      () => s17Tab.view.webContents.executeJavaScript(`document.documentElement.getAttribute('data-autodom-dark') === 'dark'`),
+      4000,
+      50,
+      'Darken Pages re-enabled'
+    );
+    await mainWindow.webContents.executeJavaScript(`
+      window.AutoDomBridge.setDarkMode('off');
+      document.getElementById('btn-hub-close').click();
+    `);
+  } finally {
+    await resizeAndSync(1280, 860);
+    await new Promise((r) => stage17Server.close(r));
   }
 
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);

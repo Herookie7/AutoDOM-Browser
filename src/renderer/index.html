@@ -67,6 +67,7 @@
             autocomplete="off"
             placeholder="URL or search…"
           />
+          <button id="btn-url-clear" class="omnibox-clear hidden" type="button" title="Clear URL" aria-label="Clear URL">×</button>
           <button id="btn-bookmark-star" class="star-btn" type="button" title="Bookmark this page" aria-label="Bookmark">☆</button>
           <span class="omnibox-kbd" title="Focus Address Bar">Ctrl+L</span>
         </div>
@@ -662,6 +663,10 @@
               <p class="card-sub">Switch full app theme and per-site webpage inverter</p>
             </div>
           </div>
+          <label class="toggle-row" style="margin:4px 0 8px;">
+            <input id="chk-darken-pages" type="checkbox" checked />
+            <span><strong>Darken Pages</strong> (auto-invert bright sites when Dark/AMOLED theme is on)</span>
+          </label>
           <div style="font-size:11px;font-weight:700;color:var(--text-secondary);margin:6px 0 4px;">App &amp; Default Theme</div>
           <div class="viewport-toggle" style="display:flex;width:100%;margin-bottom:10px;" role="group" aria-label="App Theme">
             <button class="vp-btn active app-theme-btn" data-app-theme="off" type="button" style="flex:1;">Light</button>

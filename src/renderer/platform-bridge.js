@@ -187,6 +187,7 @@
       shareDownload: (id) => invoke('browser:downloads-share', id),
       showDownloadInFolder: null,
       deleteDownload: (id) => invoke('browser:downloads-delete', id),
+      deleteDownloadFile: (id) => invoke('browser:downloads-delete-file', id),
       clearDownloads: () => invoke('browser:downloads-clear'),
 
       listPageFiles: () => invoke('browser:page-files-list'),

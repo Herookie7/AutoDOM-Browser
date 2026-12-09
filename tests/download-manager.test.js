@@ -355,3 +355,70 @@ test('extractPageFilesFromDocument captures thumbnailUrl for images, wrapped anc
   assert.equal(videoWithPoster.kind, 'video');
   assert.equal(videoWithPoster.thumbnailUrl, 'https://portal.example.edu/thumbs/lecture-poster.jpg');
 });
+
+test('DownloadEngine.cancel keeps disk file (Remove) while deleteFile deletes file from storage and removes entry', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodom-dl-del-'));
+  const storePath = path.join(tmpDir, 'browser-data.json');
+  const dlDir = path.join(tmpDir, 'downloads');
+
+  try {
+    const store = new BrowserDataStore(storePath);
+    const engine = new DownloadEngine({
+      browserDataStore: store,
+      downloadsDir: dlDir,
+    });
+
+    const jobKeep = await engine.enqueue({
+      url: 'data:text/plain;base64,a2VlcC1tZQ==',
+      filename: 'keep-on-disk.txt',
+    });
+    const jobDel = await engine.enqueue({
+      url: 'data:text/plain;base64,ZGVsZXRlLW1l',
+      filename: 'wipe-from-disk.txt',
+    });
+
+    const waitDone = async (id) => {
+      for (let i = 0; i < 60; i++) {
+        const d = store.getDownload(id);
+        if (d && d.state === 'completed') return d;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      throw new Error(`Download ${id} timed out`);
+    };
+
+    const doneKeep = await waitDone(jobKeep.id);
+    const doneDel = await waitDone(jobDel.id);
+    assert.equal(fs.existsSync(doneKeep.savePath), true);
+    assert.equal(fs.existsSync(doneDel.savePath), true);
+
+    // 1. Remove from list only -> file stays on disk
+    const removedOnly = await engine.cancel(jobKeep.id);
+    assert.equal(removedOnly, true);
+    assert.equal(store.getDownload(jobKeep.id), null);
+    assert.equal(fs.existsSync(doneKeep.savePath), true);
+
+    // 2. Delete File -> deletes actual file from disk and removes entry
+    const delRes = await engine.deleteFile(jobDel.id);
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.deleted, true);
+    assert.equal(delRes.removedRecord, true);
+    assert.equal(fs.existsSync(doneDel.savePath), false);
+    assert.equal(store.getDownload(jobDel.id), null);
+
+    // 3. Delete File when underlying file already disappeared -> clears entry gracefully
+    const jobGone = await engine.enqueue({
+      url: 'data:text/plain;base64,Z29uZQ==',
+      filename: 'already-gone.txt',
+    });
+    const doneGone = await waitDone(jobGone.id);
+    fs.unlinkSync(doneGone.savePath);
+    const goneRes = await engine.deleteFile(jobGone.id);
+    assert.equal(goneRes.ok, true);
+    assert.equal(goneRes.deleted, false);
+    assert.equal(goneRes.missing, true);
+    assert.equal(goneRes.removedRecord, true);
+    assert.equal(store.getDownload(jobGone.id), null);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

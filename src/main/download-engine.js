@@ -364,6 +364,57 @@ class DownloadEngine {
     return ok;
   }
 
+  async deleteFile(id) {
+    this.pendingQueue = this.pendingQueue.filter((t) => t.id !== id);
+    const run = this.activeRuns.get(id);
+    if (run) {
+      run.cancelled = true;
+      run.controller.abort();
+      await new Promise((r) => setTimeout(r, 40));
+    }
+    const rec = this.store.getDownload(id);
+    if (!rec) {
+      return { ok: false, deleted: false, missing: true, removedRecord: false, message: 'Download item not found' };
+    }
+
+    const filename = rec.filename || 'file';
+    let deleted = false;
+    let missing = true;
+
+    if (rec.savePath) {
+      const partPath = `${rec.savePath}.part`;
+      if (fs.existsSync(partPath)) {
+        try {
+          fs.unlinkSync(partPath);
+        } catch {
+          // ignore part cleanup errors
+        }
+      }
+      if (fs.existsSync(rec.savePath)) {
+        missing = false;
+        try {
+          await fs.promises.unlink(rec.savePath);
+          deleted = true;
+        } catch (err) {
+          const msg = err && err.message ? err.message : 'Unable to delete file';
+          return { ok: false, deleted: false, missing: false, removedRecord: false, error: msg };
+        }
+      }
+    }
+
+    const removedRecord = this.store.deleteDownload(id);
+    this.emitUpdate();
+    return {
+      ok: true,
+      deleted,
+      missing,
+      removedRecord,
+      message: deleted
+        ? `Deleted ${filename} from device`
+        : `${filename} was already deleted from storage; removed entry`,
+    };
+  }
+
   async _startWorker(id, reqOpts) {
     const rec = this.store.getDownload(id);
     if (!rec || rec.state === 'paused') return;
