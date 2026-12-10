@@ -1,12 +1,25 @@
 (function () {
   'use strict';
 
+  function isCompactMobileViewport() {
+    if (typeof window.__autodomAndroidHost !== 'undefined') return true;
+    if (window.innerWidth < 768) return true;
+    const coarse =
+      typeof window.matchMedia === 'function' && window.matchMedia('(hover: none) and (pointer: coarse)').matches;
+    if (coarse && window.innerWidth <= 1024) return true;
+    return window.innerHeight <= 540 && window.innerWidth <= 1024;
+  }
+
+  window.__AutoDomPlatformBridge = {
+    isCompactViewport: isCompactMobileViewport,
+  };
+
   function measureShellInsets() {
     const hdr = document.getElementById('chrome-header');
     const drawer = document.getElementById('automation-drawer');
     const thumbBar = document.getElementById('mobile-thumb-bar');
     const hub = document.getElementById('browser-hub');
-    const isMobile = window.innerWidth < 768;
+    const isMobile = isCompactMobileViewport();
 
     const overlayOpen = Boolean(hub && !hub.classList.contains('hidden'));
     const chromeHidden = Boolean(hdr && hdr.classList.contains('chrome-hidden'));
@@ -143,7 +156,7 @@
       reopenClosedTab: () => invoke('shell:reopen-closed-tab'),
       navigate: async (url) => {
         await invoke('shell:navigate', url);
-        if (window.innerWidth < 768) {
+        if (isCompactMobileViewport()) {
           await invoke('shell:set-drawer', { open: false });
         }
       },
@@ -201,14 +214,14 @@
       inspectPage: (opts) => invoke('autodom:inspect', opts),
       toggleXRay: (show) => invoke('autodom:toggle-xray', show),
       toggleDistractionPicker: async (enable) => {
-        if (window.innerWidth < 768 && enable) {
+        if (isCompactMobileViewport() && enable) {
           await invoke('shell:set-drawer', { open: false });
         }
         return invoke('autodom:toggle-distraction-picker', Boolean(enable));
       },
       clearHiddenElements: () => invoke('autodom:clear-hidden-elements'),
       flashField: async (selector, frameIndex) => {
-        if (window.innerWidth < 768) {
+        if (isCompactMobileViewport()) {
           const curSnap = lastShellState && lastShellState.drawerSnap;
           if (!curSnap || curSnap === 'full') {
             await invoke('shell:set-drawer', { open: true, snap: 'half' });
@@ -229,7 +242,7 @@
 
       runDryRun: async (payload) => {
         const res = await invoke('autodom:dry-run', payload);
-        if (window.innerWidth < 768 && res && res.ok) {
+        if (isCompactMobileViewport() && res && res.ok) {
           setTimeout(() => invoke('shell:set-drawer', { open: true, snap: 'peek' }), 220);
         }
         return res;
@@ -255,7 +268,7 @@
       updateVaultSettings: (patch) => invoke('vault:update-settings', patch),
       autofillCredential: async (id) => {
         const res = await invoke('vault:autofill', id);
-        if (window.innerWidth < 768 && res && res.filled) {
+        if (isCompactMobileViewport() && res && res.filled) {
           await invoke('shell:set-drawer', { open: false });
         }
         return res;

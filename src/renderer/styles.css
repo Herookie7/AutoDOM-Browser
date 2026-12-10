@@ -502,13 +502,18 @@ html, body {
   background: var(--bg-toolbar);
   border-bottom: 1px solid var(--border);
   flex-shrink: 0;
+  min-width: 0;
+  overflow: hidden;
 }
 .hub-nav {
   display: flex;
   align-items: center;
   gap: 4px;
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
   overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
 }
 .hub-nav::-webkit-scrollbar { display: none; }
@@ -523,6 +528,7 @@ html, body {
   border-radius: 8px;
   cursor: pointer;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 .htab.active {
   background: var(--accent-soft);
@@ -904,23 +910,31 @@ html, body {
 .btn-danger:hover { background: var(--danger-hover); }
 
 .btn-stop-pill {
-  background: var(--bg-card);
-  color: var(--text-secondary);
-  border-color: var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  border-color: var(--border);
+  opacity: 0.65;
+  box-shadow: none;
 }
 .btn-stop-pill .stop-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 2px;
-  background: var(--danger);
+  background: currentColor;
+  opacity: 0.7;
 }
-.btn-stop-pill:hover { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); }
+.btn-stop-pill:hover { background: var(--danger-bg); color: var(--danger); border-color: var(--danger-border); opacity: 1; }
 .btn-stop-pill.is-active {
   background: var(--danger-btn-bg);
   color: #fff;
   border-color: var(--danger-btn-bg);
+  opacity: 1;
+  box-shadow: 0 2px 8px rgba(220, 38, 38, 0.35);
 }
-.btn-stop-pill.is-active .stop-dot { background: #fff; }
+.btn-stop-pill.is-active .stop-dot {
+  background: #fff;
+  opacity: 1;
+}
 
 .kbd-mini {
   font-family: inherit;
@@ -1564,8 +1578,8 @@ html, body {
 }
 .toast.warn { background: var(--danger-btn-bg); color: #fff; }
 
-/* Mobile & Android Responsive Layout (< 768px) */
-@media (max-width: 767px) {
+/* Mobile & Android Responsive Layout (portrait + touch / phone landscape) */
+@media (max-width: 767px), ((hover: none) and (pointer: coarse) and (max-width: 1024px)), ((max-height: 540px) and (max-width: 1024px)) {
   .chrome-header {
     position: fixed;
     top: 0;

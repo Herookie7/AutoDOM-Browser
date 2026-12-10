@@ -292,8 +292,18 @@ for (const row of autodom.data) {
     return api.setDrawerOpen(open, undefined, currentSheetSnap);
   }
 
+  function isCompactMobile() {
+    if (window.__AutoDomPlatformBridge && typeof window.__AutoDomPlatformBridge.isCompactViewport === 'function') {
+      return window.__AutoDomPlatformBridge.isCompactViewport();
+    }
+    if (typeof window.__autodomAndroidHost !== 'undefined') return true;
+    if (window.innerWidth < 768) return true;
+    return window.innerHeight <= 540 && window.innerWidth <= 1024;
+  }
+
   function syncResponsiveToolbar() {
-    const isMobile = window.innerWidth < 768;
+    const isMobile = isCompactMobile();
+    document.documentElement.classList.toggle('is-mobile-shell', isMobile);
     const chromeHidden = Boolean(
       (shellState?.immersiveMode || shellState?.chromeAutoHidden) &&
       !shellState?.drawerOpen &&
@@ -1418,8 +1428,11 @@ for (const row of autodom.data) {
 
   function renderJob(job) {
     const isRunningNow =
-      job && ['running', 'waiting_reload', 'resuming', 'submit_guard', 'paused'].includes(job.status);
+      job && ['running', 'waiting_reload', 'resuming', 'submit_guard'].includes(job.status);
     els.btnKillSwitch.classList.toggle('is-active', Boolean(isRunningNow));
+    if (els.btnPeekStop) {
+      els.btnPeekStop.classList.toggle('is-active', Boolean(isRunningNow));
+    }
 
     if (!job) {
       els.jobTabBadge.classList.add('hidden');
@@ -1585,7 +1598,7 @@ for (const row of autodom.data) {
           errorMode: r.errorMode || 'continue',
         });
         switchDrawerPanel('job');
-        if (window.innerWidth < 768) {
+        if (isCompactMobile()) {
           await setDrawerSnap('peek', true);
         }
         showToast(`Running "${r.name}"`);
@@ -1733,7 +1746,7 @@ for (const row of autodom.data) {
     if (state.drawerSnap) {
       applySheetSnapUi(state.drawerSnap);
     }
-    if (state.drawerWidth && window.innerWidth >= 768) {
+    if (state.drawerWidth && !isCompactMobile()) {
       els.drawer.style.width = `${state.drawerWidth}px`;
       els.drawer.style.height = '';
     }
@@ -1875,7 +1888,7 @@ for (const row of autodom.data) {
     const getClientY = (e) => (e.touches && e.touches[0] ? e.touches[0].clientY : e.clientY);
 
     const startSheetDrag = (e) => {
-      if (window.innerWidth >= 768) return;
+      if (!isCompactMobile()) return;
       sheetDragging = true;
       startY = getClientY(e);
       startHeight = els.drawer.getBoundingClientRect().height;
@@ -2285,7 +2298,7 @@ for (const row of autodom.data) {
   els.btnInspect.addEventListener('click', async () => {
     await api.inspectPage({ showXRay: true });
     if (!shellState?.drawerOpen) {
-      if (window.innerWidth < 768) {
+      if (isCompactMobile()) {
         await setDrawerSnap('half', true);
       } else {
         await api.setDrawerOpen(true);
@@ -2311,7 +2324,7 @@ for (const row of autodom.data) {
   els.btnKillSwitch.addEventListener('click', () => api.stopAll());
   els.btnToggleDrawer.addEventListener('click', () => {
     const nextOpen = !shellState?.drawerOpen;
-    if (window.innerWidth < 768 && nextOpen) {
+    if (isCompactMobile() && nextOpen) {
       setDrawerSnap(currentSheetSnap || 'half', true);
     } else {
       api.setDrawerOpen(nextOpen, undefined, currentSheetSnap);
@@ -2334,8 +2347,8 @@ for (const row of autodom.data) {
   els.btnDesktopMode.addEventListener('click', () => applyViewportChoice(true));
 
   els.btnPasswords.addEventListener('click', async () => {
-    if (!shellState?.drawerOpen || (window.innerWidth < 768 && currentSheetSnap !== 'full')) {
-      if (window.innerWidth < 768) {
+    if (!shellState?.drawerOpen || (isCompactMobile() && currentSheetSnap !== 'full')) {
+      if (isCompactMobile()) {
         await setDrawerSnap('full', true);
       } else {
         await api.setDrawerOpen(true);
@@ -2435,7 +2448,7 @@ for (const row of autodom.data) {
   if (els.btnHalfRun) {
     els.btnHalfRun.addEventListener('click', async () => {
       els.btnRunJob.click();
-      if (window.innerWidth < 768 && els.scriptInput.value.trim()) {
+      if (isCompactMobile() && els.scriptInput.value.trim()) {
         await setDrawerSnap('peek', true);
       }
     });
@@ -2720,7 +2733,7 @@ for (const row of autodom.data) {
 
   const startZapMode = async () => {
     closeHub();
-    if (window.innerWidth < 768) {
+    if (isCompactMobile()) {
       await setDrawerSnap(currentSheetSnap || 'half', false);
     }
     if (api.toggleDistractionPicker) {
@@ -2900,7 +2913,7 @@ for (const row of autodom.data) {
     } else if (channel === 'autodom:job-updated') {
       renderJob(data);
     } else if (channel === 'autodom:xray-selected') {
-      if (window.innerWidth >= 768 || (shellState?.drawerOpen && currentSheetSnap === 'full')) {
+      if (!isCompactMobile() || (shellState?.drawerOpen && currentSheetSnap === 'full')) {
         switchDrawerPanel('inspect');
       }
       const cards = els.fieldsList.querySelectorAll('.item-card');

@@ -15,14 +15,14 @@
   const FOOTER_PAD_ATTR = 'data-autodom-fit-footer';
 
   const FORCE_DARK_CSS = `
-    html[${DARK_ATTR}="amoled"] {
+    html[${DARK_ATTR}="amoled"]:not(:has(:fullscreen)):not(:has(:-webkit-full-screen)):not(.autodom-has-fullscreen) {
       background-color: #ffffff !important;
       color: #000000 !important;
       filter: invert(1) hue-rotate(180deg) !important;
       color-scheme: dark !important;
       min-height: 100%;
     }
-    html[${DARK_ATTR}="dark"] {
+    html[${DARK_ATTR}="dark"]:not(:has(:fullscreen)):not(:has(:-webkit-full-screen)):not(.autodom-has-fullscreen) {
       background-color: #ffffff !important;
       color: #000000 !important;
       filter: invert(0.92) hue-rotate(180deg) contrast(1.06) !important;
@@ -30,8 +30,9 @@
       min-height: 100%;
     }
     html[${DARK_ATTR}] img,
-    html[${DARK_ATTR}] picture,
     html[${DARK_ATTR}] video,
+    html[${DARK_ATTR}] picture,
+    html[${DARK_ATTR}] svg,
     html[${DARK_ATTR}] canvas,
     html[${DARK_ATTR}] iframe,
     html[${DARK_ATTR}] [style*="background-image"],
@@ -41,9 +42,26 @@
     html[${DARK_ATTR}] #__autodom-host {
       filter: invert(1) hue-rotate(180deg) !important;
     }
+    /* Avoid double-inverting nested media (e.g. picture > img, div[background-image] > img, svg > image) */
+    html[${DARK_ATTR}] picture img,
+    html[${DARK_ATTR}] picture video,
+    html[${DARK_ATTR}] svg img,
+    html[${DARK_ATTR}] [style*="background-image"] img,
+    html[${DARK_ATTR}] [style*="background-image"] video,
+    html[${DARK_ATTR}] [style*="background-image"] picture,
+    html[${DARK_ATTR}] [style*="background-image"] svg,
+    html[${DARK_ATTR}] [style*="background-image"] canvas,
+    html[${DARK_ATTR}] iframe * {
+      filter: none !important;
+    }
     html[${DARK_ATTR}]:has(:fullscreen),
     html[${DARK_ATTR}]:has(:-webkit-full-screen),
     html[${DARK_ATTR}].autodom-has-fullscreen,
+    html[${DARK_ATTR}]:has(:fullscreen) *,
+    html[${DARK_ATTR}]:has(:-webkit-full-screen) *,
+    html[${DARK_ATTR}].autodom-has-fullscreen * {
+      filter: none !important;
+    }
     html[${DARK_ATTR}]:has(:fullscreen) video,
     html[${DARK_ATTR}]:has(:-webkit-full-screen) video,
     html[${DARK_ATTR}].autodom-has-fullscreen video {
@@ -64,8 +82,8 @@
   const FIT_MOBILE_CSS = `
     html {
       width: 100% !important;
-      max-width: 100vw !important;
-      min-width: 0 !important;
+      min-width: 100% !important;
+      max-width: 100% !important;
       min-height: 100% !important;
       overflow-x: hidden !important;
       scrollbar-width: thin;
@@ -73,8 +91,8 @@
     }
     body {
       width: 100% !important;
+      min-width: 100% !important;
       max-width: 100% !important;
-      min-width: 0 !important;
       min-height: 100% !important;
       overflow-x: hidden !important;
       margin-left: 0 !important;
@@ -155,7 +173,7 @@
       min-width: 0 !important;
     }
     [${FIT_ATTR}="floating-panel"] {
-      max-width: calc(100vw - 16px) !important;
+      max-width: 100% !important;
       max-height: calc(100dvh - 24px) !important;
       overflow-x: auto !important;
       overflow-y: auto !important;
@@ -258,7 +276,7 @@
       const minW = parseFloat(cs.minWidth) || 0;
       const declaredW = parseFloat(el.style && el.style.width) || 0;
       const vh = (win && win.innerHeight) || (doc.documentElement && doc.documentElement.clientHeight) || 0;
-      if ((cs.position === 'fixed' || cs.position === 'sticky') && (rect.width > vw - 8 || rect.right > vw || rect.left < 0 || (vh > 0 && rect.height > vh - 24))) {
+      if ((cs.position === 'fixed' || cs.position === 'sticky') && (rect.width > vw + 1 || rect.right > vw + 1 || rect.left < -1 || (vh > 0 && rect.height > vh - 24))) {
         el.setAttribute(FIT_ATTR, 'floating-panel');
         tagged++;
         continue;

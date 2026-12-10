@@ -48,7 +48,7 @@ test('applyFitMobile injects non-destructive responsive CSS without altering DOM
 
   const styleEl = doc.getElementById(STYLE_ID);
   assert.ok(styleEl);
-  assert.match(styleEl.textContent, /max-width:\s*100vw\s*!important/);
+  assert.match(styleEl.textContent, /max-width:\s*100%\s*!important/);
   assert.match(styleEl.textContent, /overflow-x:\s*hidden\s*!important/);
   assert.match(styleEl.textContent, /overflow-x:\s*auto\s*!important/);
 
@@ -190,8 +190,34 @@ test('applyForceDark toggles dark and AMOLED modes while preserving media, input
   applyForceDark(doc, 'dark');
   const cssWithFs = doc.getElementById(DARK_STYLE_ID).textContent;
   assert.match(cssWithFs, /autodom-has-fullscreen[\s\S]*filter:\s*none\s*!important/);
+  assert.match(cssWithFs, /svg[\s\S]*invert\(1\)/);
+  assert.match(cssWithFs, /picture img[\s\S]*filter:\s*none\s*!important/);
+  assert.match(cssWithFs, /\[style\*="background-image"\] img[\s\S]*filter:\s*none\s*!important/);
   Object.defineProperty(doc, 'fullscreenElement', { value: doc.body, configurable: true });
   const skipped = applyFitMobile(doc);
   assert.equal(skipped.applied, false);
   assert.equal(skipped.skippedFullscreen, true);
+});
+
+test('applyFitMobile avoids right-side gutter on full-width fixed/sticky headers and shells', () => {
+  const dom = new JSDOM(`
+    <!DOCTYPE html>
+    <html>
+      <body>
+        <header id="full-hdr" style="position:fixed;top:0;left:0;width:360px;height:48px;">Header</header>
+        <main id="main-shell" style="width:360px;">Main Content</main>
+      </body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  Object.defineProperty(dom.window, 'innerWidth', { value: 360, configurable: true });
+  Object.defineProperty(dom.window, 'innerHeight', { value: 800, configurable: true });
+  doc.getElementById('full-hdr').getBoundingClientRect = () => ({ left: 0, right: 360, top: 0, bottom: 48, width: 360, height: 48 });
+  doc.getElementById('main-shell').getBoundingClientRect = () => ({ left: 0, right: 360, top: 48, bottom: 500, width: 360, height: 452 });
+
+  applyFitMobile(doc);
+  assert.equal(doc.getElementById('full-hdr').hasAttribute('data-autodom-fit'), false);
+  const fitCss = doc.getElementById(STYLE_ID).textContent;
+  assert.doesNotMatch(fitCss, /100vw\s*-\s*16px/);
+  assert.match(fitCss, /html\s*\{[\s\S]*max-width:\s*100%\s*!important/);
 });

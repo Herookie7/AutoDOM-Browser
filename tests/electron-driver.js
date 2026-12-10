@@ -2018,6 +2018,171 @@ async function runElectronSelfTest(ctx) {
     await new Promise((r) => stage17Server.close(r));
   }
 
+  console.log('[E2E] 18. Verifying zero right-side gutter, phone landscape chrome, blank close/toast guard, hub scroll & conditional Stop emphasis...');
+  let s18Base = '';
+  const stage18Server = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(`<!DOCTYPE html><html><head><title>Portal Fit Check</title></head><body>
+      <header id="sticky-full" style="position:fixed;top:0;left:0;width:100%;height:46px;background:#fff;">Top Bar</header>
+      <main id="content-main" style="margin-top:52px;width:100%;">Full Width Body</main>
+    </body></html>`);
+  });
+  await new Promise((r) => stage18Server.listen(0, '127.0.0.1', r));
+  s18Base = `http://127.0.0.1:${stage18Server.address().port}`;
+  try {
+    // A. Right-side zero blank gutter at 360x800 + Landscape compact mobile chrome at 800x360
+    const s18Tab = createTab(`${s18Base}/portal`, true, { desktopMode: false });
+    await waitFor(() => getTabById(s18Tab.id).url.startsWith(s18Base) && !getTabById(s18Tab.id).isLoading, 8000, 60, 's18 portal loaded');
+
+    await resizeAndSync(360, 800);
+    await waitFor(
+      () => s18Tab.view.webContents.executeJavaScript(`Boolean(document.getElementById('__autodom-mobile-fit'))`),
+      4000,
+      50,
+      'mobile fit active on s18 portal'
+    );
+    const fullWidth360 = await s18Tab.view.webContents.executeJavaScript(`
+      (() => {
+        const hdr = document.getElementById('sticky-full');
+        const main = document.getElementById('content-main');
+        return {
+          hdrFitAttr: hdr.getAttribute('data-autodom-fit'),
+          hdrRight: Math.round(hdr.getBoundingClientRect().right),
+          mainRight: Math.round(main.getBoundingClientRect().right),
+          winW: window.innerWidth,
+        };
+      })()
+    `);
+    assert.equal(fullWidth360.hdrFitAttr, null, 'Full-width sticky header must not be shrunk as floating-panel');
+    assert.ok(fullWidth360.hdrRight >= 359 && fullWidth360.mainRight >= 359, `Expected full width without right gutter: ${JSON.stringify(fullWidth360)}`);
+
+    // Rotate to phone landscape (800x360): stays compact mobile chrome, NO desktop tab bar or Ctrl+L pill
+    await resizeAndSync(800, 360);
+    const landscapeUi = await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const hdr = document.getElementById('chrome-header');
+        const tabStrip = document.querySelector('.tab-strip');
+        const kbd = document.querySelector('.omnibox-kbd');
+        const thumbBar = document.getElementById('mobile-thumb-bar');
+        return {
+          isMobileClass: document.documentElement.classList.contains('is-mobile-shell'),
+          hdrH: Math.round(hdr.getBoundingClientRect().height),
+          tabStripDisplay: window.getComputedStyle(tabStrip).display,
+          kbdDisplay: window.getComputedStyle(kbd).display,
+          thumbBarVisible: !thumbBar.classList.contains('hidden') && window.getComputedStyle(thumbBar).display !== 'none',
+        };
+      })()
+    `);
+    assert.equal(landscapeUi.isMobileClass, true);
+    assert.ok(landscapeUi.hdrH <= 54, `Landscape top chrome must stay compact (<= 54px), got ${landscapeUi.hdrH}px`);
+    assert.equal(landscapeUi.tabStripDisplay, 'none', 'Desktop tab bar must stay hidden in phone landscape');
+    assert.equal(landscapeUi.kbdDisplay, 'none', 'Ctrl+L hint must stay hidden in phone landscape');
+    assert.equal(landscapeUi.thumbBarVisible, true, 'Bottom thumb bar must remain active in phone landscape');
+
+    // B. Hub nav scrollable horizontally so Downloads never clips on 360x800
+    await resizeAndSync(360, 800);
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-browser-menu').click();`);
+    const hubNavScroll = await waitFor(
+      () =>
+        mainWindow.webContents.executeJavaScript(`
+          (() => {
+            const nav = document.querySelector('.hub-nav');
+            const dlTab = document.querySelector('.htab[data-hub="downloads"]');
+            if (!nav || !dlTab) return null;
+            const navCs = window.getComputedStyle(nav);
+            dlTab.scrollIntoView({ inline: 'end' });
+            const nr = nav.getBoundingClientRect();
+            const dr = dlTab.getBoundingClientRect();
+            return {
+              overflowX: navCs.overflowX,
+              scrollWidth: nav.scrollWidth,
+              clientWidth: nav.clientWidth,
+              flexShrink: window.getComputedStyle(dlTab).flexShrink,
+              dlVisibleInNav: dr.left >= nr.left - 1 && dr.right <= nr.right + 1,
+            };
+          })()
+        `),
+      4000,
+      50,
+      'Hub nav horizontally scrollable with Downloads accessible'
+    );
+    assert.equal(hubNavScroll.overflowX, 'auto');
+    assert.equal(hubNavScroll.flexShrink, '0');
+    assert.equal(hubNavScroll.dlVisibleInNav, true);
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-hub-close').click();`);
+
+    // C. Blank tab close skips closedTabs & does NOT show "All automation stopped" toast when idle
+    await resizeAndSync(1280, 860);
+    const closedBefore = (await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`)).closedTabsCount || 0;
+    const blankFileUrl = require('url').pathToFileURL(path.join(__dirname, '../src/renderer/start.html')).href;
+    const blankTab = createTab(blankFileUrl, true);
+    await waitFor(() => !blankTab.isLoading && getActiveTab().id === blankTab.id, 6000, 50, 'blank Start tab ready');
+
+    // Clear toast bar cleanly before closing idle tabs
+    await mainWindow.webContents.executeJavaScript(`
+      (() => {
+        const tb = document.getElementById('toast-bar');
+        if (tb) { tb.classList.add('hidden'); tb.textContent = ''; }
+      })();
+    `);
+    await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.closeTab(${JSON.stringify(blankTab.id)});`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const afterBlankClose = await mainWindow.webContents.executeJavaScript(`
+      ({
+        state: window.AutoDomBridge.getState ? null : null,
+        toastHidden: document.getElementById('toast-bar').classList.contains('hidden'),
+        toastText: document.getElementById('toast-bar').textContent || '',
+      })
+    `);
+    const stateAfterBlank = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
+    assert.equal(stateAfterBlank.closedTabsCount, closedBefore, 'Closing Start Page must NOT push to Reopen closedTabs');
+    assert.equal(afterBlankClose.toastHidden, true, `Unexpected toast on idle blank tab close: ${afterBlankClose.toastText}`);
+
+    // Closing real http(s) tab with no running job STILL avoids kill-switch toast AND pushes to Reopen stack
+    await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.closeTab(${JSON.stringify(s18Tab.id)});`);
+    await new Promise((r) => setTimeout(r, 150));
+    const stateAfterHttp = await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.getState()`);
+    const toastAfterHttp = await mainWindow.webContents.executeJavaScript(`document.getElementById('toast-bar').textContent || ''`);
+    assert.equal(stateAfterHttp.closedTabsCount, closedBefore + 1, 'Real http(s) tab close must push to Reopen closedTabs');
+    assert.doesNotMatch(toastAfterHttp, /automation stopped|Kill Switch/i);
+
+    // D. Conditional bottom Stop button emphasis (only .is-active when job is actively running)
+    const activeTabNow = getActiveTab();
+    const idleStopCheck = await mainWindow.webContents.executeJavaScript(`
+      document.getElementById('btn-kill-switch').classList.contains('is-active')
+    `);
+    assert.equal(idleStopCheck, false, 'Stop button must not be emphasized when no job is running');
+
+    const s18Job = jobStore.createJob({
+      tabId: activeTabNow.id,
+      url: activeTabNow.url,
+      scopeMode: 'origin',
+      script: 'await new Promise(r => setTimeout(r, 500));',
+      persistent: false,
+    });
+    activeTabNow.activeJobId = s18Job.id;
+    jobStore.setStatus(s18Job.id, 'running', { active: true, currentStep: 'Running' });
+    mainWindow.webContents.send('autodom:job-updated', jobStore.getJob(s18Job.id));
+
+    await waitFor(
+      () => mainWindow.webContents.executeJavaScript(`document.getElementById('btn-kill-switch').classList.contains('is-active')`),
+      3000,
+      40,
+      'Stop button emphasized while job running'
+    );
+    await mainWindow.webContents.executeJavaScript(`document.getElementById('btn-kill-switch').click();`);
+    await waitFor(
+      () => mainWindow.webContents.executeJavaScript(`!document.getElementById('btn-kill-switch').classList.contains('is-active')`),
+      4000,
+      40,
+      'Stop emphasis cleared after stopping job'
+    );
+  } finally {
+    await resizeAndSync(1280, 860);
+    await new Promise((r) => stage18Server.close(r));
+  }
+
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 
   console.log('[E2E] ALL ELECTRON + SHELL UI SELF-TESTS PASSED!');

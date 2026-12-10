@@ -276,7 +276,7 @@ function layoutActiveTab({ animate = false } = {}) {
   }
   const prevWidth = lastLayoutBounds ? lastLayoutBounds.width : null;
   const [width, height] = mainWindow.getContentSize();
-  const isMobile = width < 768;
+  const isMobile = width < 768 || (height <= 540 && width <= 1024);
   const hideChromeBars = htmlFullscreen || ((immersiveMode || (isMobile && chromeAutoHidden)) && !drawerOpen && !overlayOpen);
   const effectiveTop = hideChromeBars ? 0 : chromeHeight;
   const effectiveBottom = hideChromeBars ? 0 : (isMobile ? bottomInset : 0);
@@ -348,13 +348,17 @@ function layoutActiveTab({ animate = false } = {}) {
   }
 }
 
+function isCompactWindowSize(width, height) {
+  return width < 768 || (height <= 540 && width <= 1024);
+}
+
 async function syncChromePillForTab(tab) {
   if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   const wc = tab.view.webContents;
   const hudToken = tab.hudToken || crypto.randomUUID();
   tab.hudToken = hudToken;
-  const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
-  const showAutoHiddenPill = !immersiveMode && winWidth < 768 && chromeAutoHidden && !drawerOpen && !overlayOpen;
+  const [winWidth, winHeight] = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize() : [1440, 900];
+  const showAutoHiddenPill = !immersiveMode && isCompactWindowSize(winWidth, winHeight) && chromeAutoHidden && !drawerOpen && !overlayOpen;
   try {
     await wc.executeJavaScript(`
       (() => {
@@ -818,7 +822,8 @@ async function syncHiddenElements(tab) {
 async function applyViewportMode(tab) {
   if (!tab || !tab.view || tab.view.webContents.isDestroyed()) return;
   const wc = tab.view.webContents;
-  const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+  const [winWidth, winHeight] = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize() : [1440, 900];
+  const isCompactWin = isCompactWindowSize(winWidth, winHeight);
   const boundsW = tab.view && typeof tab.view.getBounds === 'function' ? tab.view.getBounds().width : 0;
   const targetW = boundsW > 0 ? boundsW : winWidth;
   const darkMode = getTabDarkMode(tab);
@@ -839,7 +844,7 @@ async function applyViewportMode(tab) {
           return r;
         })();
       `);
-    } else if (winWidth < 768) {
+    } else if (isCompactWin) {
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
@@ -1258,9 +1263,12 @@ async function executeTabJob(tabId, jobId) {
   }
 }
 
-async function emergencyStop(targetTabId = null) {
+async function emergencyStop(targetTabId = null, opts = {}) {
+  const { notifyIfIdle = true } = opts || {};
   const targetTabs = targetTabId ? [tabs.get(targetTabId)].filter(Boolean) : Array.from(tabs.values());
+  let hadActiveAutomation = false;
   for (const tab of targetTabs) {
+    const hadTabWork = Boolean(tab.activeRun || tab.executingJob || tab.resumeTimer);
     if (tab.activeRun) {
       tab.activeRun.aborted = true;
       if (tab.activeRun.submitGuardResolver) {
@@ -1273,6 +1281,9 @@ async function emergencyStop(targetTabId = null) {
       tab.resumeTimer = null;
     }
     const stopped = jobStore.stopAllActiveForTab(tab.id, 'Stopped by Emergency Kill Switch (Esc)');
+    if (hadTabWork || stopped.length > 0) {
+      hadActiveAutomation = true;
+    }
     if (tab.view && !tab.view.webContents.isDestroyed()) {
       try {
         await tab.view.webContents.executeJavaScript(`
@@ -1294,7 +1305,9 @@ async function emergencyStop(targetTabId = null) {
   }
   persistSessionState();
   emitStateUpdate();
-  sendToShell('autodom:toast', { type: 'warn', message: 'Kill Switch activated — all automation stopped.' });
+  if (hadActiveAutomation || notifyIfIdle) {
+    sendToShell('autodom:toast', { type: 'warn', message: 'Kill Switch activated — all automation stopped.' });
+  }
 }
 
 async function syncStartPageLinks(tab) {
@@ -1658,7 +1671,7 @@ function sleepIdleTabs(minIdleMs = 0) {
 function closeTab(tabId) {
   const tab = tabs.get(tabId);
   if (!tab) return;
-  if (tab.url && !tab.url.startsWith('about:') && !tab.isPrivate) {
+  if (!tab.isPrivate && !isStartPageUrl(tab.url) && /^https?:\/\//i.test(String(tab.url || '').trim())) {
     closedTabs.unshift({
       url: tab.url,
       title: tab.title,
@@ -1667,7 +1680,7 @@ function closeTab(tabId) {
     });
     if (closedTabs.length > 15) closedTabs = closedTabs.slice(0, 15);
   }
-  emergencyStop(tabId);
+  emergencyStop(tabId, { notifyIfIdle: false });
   if (tab.view) {
     if (mainWindow && !mainWindow.isDestroyed()) {
       try { mainWindow.contentView.removeChildView(tab.view); } catch { /* ignore */ }
@@ -2524,9 +2537,9 @@ function registerIpcHandlers() {
       }
       if (tab.id === activeTabId) emitStateUpdate();
     } else if (action === 'scrollChrome') {
-      const winWidth = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize()[0] : 1440;
+      const [winWidth, winHeight] = mainWindow && !mainWindow.isDestroyed() ? mainWindow.getContentSize() : [1440, 900];
       const keepChromeForInjectedUi = Boolean(tab.injectedUi && tab.injectedUi.hasInteractiveBottomUi);
-      if (winWidth < 768 && !immersiveMode && !drawerOpen && !overlayOpen) {
+      if (isCompactWindowSize(winWidth, winHeight) && !immersiveMode && !drawerOpen && !overlayOpen) {
         const nextHidden = keepChromeForInjectedUi ? false : Boolean(payload?.hidden);
         if (nextHidden !== chromeAutoHidden) {
           chromeAutoHidden = nextHidden;
@@ -2742,7 +2755,7 @@ async function createAppWindow() {
     width: 1440,
     height: 920,
     minWidth: 320,
-    minHeight: 480,
+    minHeight: 320,
     ...(isHeadless
       ? { x: -32000, y: -32000, show: false, skipTaskbar: true, focusable: false, opacity: 0 }
       : { show: true }),
