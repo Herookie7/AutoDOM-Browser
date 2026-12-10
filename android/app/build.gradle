@@ -4,12 +4,12 @@ plugins {
 }
 
 android {
-    namespace 'com.autodom.browser'
+    namespace 'in.ariantechinnovations.arianflow'
     compileSdk 34
     buildToolsVersion '34.0.0'
 
     defaultConfig {
-        applicationId 'com.autodom.browser'
+        applicationId 'in.ariantechinnovations.arianflow'
         minSdk 26
         targetSdk 34
         versionCode 1

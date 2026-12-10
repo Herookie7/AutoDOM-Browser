@@ -1,4 +1,4 @@
-package com.autodom.browser
+package `in`.ariantechinnovations.arianflow
 
 import android.content.ContentProvider
 import android.content.ContentValues
@@ -16,7 +16,7 @@ import java.io.FileNotFoundException
 class DownloadFileProvider : ContentProvider() {
 
     companion object {
-        const val AUTHORITY = "com.autodom.browser.fileprovider"
+        const val AUTHORITY = "in.ariantechinnovations.arianflow.fileprovider"
 
         fun getDownloadsDir(context: Context): File {
             val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)

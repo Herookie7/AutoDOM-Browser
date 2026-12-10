@@ -1273,7 +1273,7 @@ for (const row of autodom.data) {
           <div class="item-top">
             <span class="item-title">${escapeHtml(tabDisplayTitle)}</span>
             <div class="btn-row-tight">
-              ${t.hasActiveJob ? '<span class="type-tag req">AutoDOM Active</span>' : ''}
+              ${t.hasActiveJob ? '<span class="type-tag req">Automation Active</span>' : ''}
               ${sleepPill}
               ${pillHtml}
             </div>

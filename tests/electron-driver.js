@@ -2183,6 +2183,45 @@ async function runElectronSelfTest(ctx) {
     await new Promise((r) => stage18Server.close(r));
   }
 
+  // Verify ArianFlow branding, title, tagline, and bundled logo image
+  const brandCheck = await mainWindow.webContents.executeJavaScript(`
+    (() => {
+      const img = document.querySelector('.window-brand img');
+      return {
+        title: document.title,
+        brandTitle: document.querySelector('.window-brand')?.getAttribute('title') || '',
+        logoLoaded: Boolean(img && img.complete && img.naturalWidth > 0),
+      };
+    })()
+  `);
+  assert.equal(brandCheck.title, 'ArianFlow: Browser Automator');
+  assert.equal(brandCheck.brandTitle, 'ArianFlow: Browser Automator');
+  assert.equal(brandCheck.logoLoaded, true, 'Shell toolbar logo PNG must load cleanly');
+
+  const brandStartUrl = pathToFileURL(path.join(__dirname, '../src/renderer/start.html')).href;
+  const brandStartTab = createTab(brandStartUrl, true);
+  await waitFor(
+    () =>
+      brandStartTab.view.webContents.executeJavaScript(
+        `Boolean(document.querySelector('.brand-logo')?.complete && document.querySelector('.brand-logo')?.naturalWidth > 0)`
+      ).catch(() => false),
+    5000,
+    50,
+    'Start Page logo loaded'
+  );
+  const startBrandInfo = await brandStartTab.view.webContents.executeJavaScript(`
+    ({
+      title: document.title,
+      brand: document.querySelector('.brand-mark')?.textContent?.trim() || '',
+      tagline: document.querySelector('.hero-sub')?.textContent?.trim() || '',
+      logoWidth: document.querySelector('.brand-logo')?.naturalWidth || 0,
+    })
+  `);
+  assert.equal(startBrandInfo.title, 'New Tab · ArianFlow: Browser Automator');
+  assert.equal(startBrandInfo.brand, 'ArianFlow');
+  assert.equal(startBrandInfo.tagline, 'Inspect. Automate. Resume.');
+  assert.ok(startBrandInfo.logoWidth > 0, 'Start Page logo naturalWidth > 0');
+
   assert.deepEqual(shellErrors, [], `Unexpected console errors in Shell UI: ${shellErrors.join('; ')}`);
 
   console.log('[E2E] ALL ELECTRON + SHELL UI SELF-TESTS PASSED!');

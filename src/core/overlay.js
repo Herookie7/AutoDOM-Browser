@@ -1043,7 +1043,7 @@
 
     hud.innerHTML = `
       <div class="hud-header">
-        <span class="hud-title">AutoDOM HUD</span>
+        <span class="hud-title">ArianFlow HUD</span>
         <span class="status-pill ${statusClass}">${statusLabel}</span>
       </div>
       <div class="hud-metrics">

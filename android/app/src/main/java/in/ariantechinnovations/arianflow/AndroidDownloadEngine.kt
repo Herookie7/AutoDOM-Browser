@@ -1,4 +1,4 @@
-package com.autodom.browser
+package `in`.ariantechinnovations.arianflow
 
 import android.content.ContentValues
 import android.content.Context

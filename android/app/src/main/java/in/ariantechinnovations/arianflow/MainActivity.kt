@@ -1,4 +1,4 @@
-package com.autodom.browser
+package `in`.ariantechinnovations.arianflow
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
@@ -2432,7 +2432,7 @@ class MainActivity : Activity() {
                         "autodom:copy-text" -> {
                             val txt = JSONObject("{\"v\":$payload}").optString("v")
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("AutoDOM", txt))
+                            cm.setPrimaryClip(ClipData.newPlainText("ArianFlow", txt))
                             resolveShellRequest(reqId, null, "true")
                         }
                         "autodom:dry-run" -> {
@@ -3052,7 +3052,7 @@ class MainActivity : Activity() {
                         val txt = payload.optString("text", "")
                         if (txt.isNotEmpty()) {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("AutoDOM", txt))
+                            cm.setPrimaryClip(ClipData.newPlainText("ArianFlow", txt))
                             sendToShell("autodom:toast", JSONObject().put("message", "Copied selector"))
                         }
                     }

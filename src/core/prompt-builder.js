@@ -99,17 +99,17 @@
     const blueprintJson = JSON.stringify(blueprint, null, 2);
 
     const lines = [
-      'You are writing a browser automation JavaScript snippet for **AutoDOM Browser**.',
+      'You are writing a browser automation JavaScript snippet for **ArianFlow** (`ArianFlow: Browser Automator`).',
       'Generate a clean, self-contained **async** JavaScript script (top-level `await` is supported) that maps my data onto the distilled Page Blueprint below.',
       '',
-      '### AutoDOM Runtime API (`window.autodom` — already injected on the page)',
+      '### ArianFlow Runtime API (`window.autodom` — already injected on the page)',
       '- `await autodom.setValue(target, value)` — Framework-safe setter (dispatches native setters + `input`/`change`/`blur` for React, Angular, Vue, checkboxes, radios, `<select>`, and `contenteditable`). `target` can be a CSS selector string, DOM `Element`, or `{ selector, frame: frameIndex }` for iframes.',
       '- `await autodom.click(target)` — Scrolls into view and clicks a button/link.',
       '- `autodom.findRowByKey(tableSelector, keyValue, keyColumnIndex?)` — Finds a `<tr>` by matching its unique row key text (survives table re-sorting across page reloads).',
       '- Inside a matched row: `await autodom.setValue(row.querySelector(relativeSelector), value)`',
       '- `await autodom.waitForSelector(selector, timeoutMs?)` — Waits for dynamic DOM elements.',
-      '- `autodom.data` — Contains the parsed records if I loaded CSV/JSON in the AutoDOM Dataset panel (or embed parsed data directly in the script if not).',
-      '- `autodom.log(message)` — Writes status updates to the AutoDOM Drawer & HUD.',
+      '- `autodom.data` — Contains the parsed records if I loaded CSV/JSON in the ArianFlow Dataset panel (or embed parsed data directly in the script if not).',
+      '- `autodom.log(message)` — Writes status updates to the ArianFlow Drawer & HUD.',
     ];
 
     if (persistentMode) {

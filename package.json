@@ -1,7 +1,7 @@
 {
   "name": "autodom-browser",
   "version": "0.1.0",
-  "description": "AutoDOM Browser — Lightweight AI-native form & portal automation browser",
+  "description": "ArianFlow: Browser Automator — Inspect. Automate. Resume.",
   "main": "src/main/index.js",
   "scripts": {
     "start": "env -u ELECTRON_RUN_AS_NODE electron .",

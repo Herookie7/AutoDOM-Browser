@@ -3,7 +3,8 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover" />
-  <title>New Tab · AutoDOM Browser</title>
+  <title>New Tab · ArianFlow: Browser Automator</title>
+  <link rel="icon" type="image/png" href="assets/arianflow-logo.png" />
   <script>
     (function () {
       try {
@@ -81,18 +82,20 @@
     .brand-mark {
       display: inline-flex;
       align-items: center;
-      gap: 8px;
-      font-size: 20px;
+      gap: 10px;
+      font-size: 22px;
       font-weight: 800;
       letter-spacing: -0.02em;
       color: var(--text);
     }
-    .brand-dot {
-      width: 11px;
-      height: 11px;
-      border-radius: 999px;
-      background: var(--accent);
-      box-shadow: 0 0 0 4px var(--accent-soft);
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: 9px;
+      object-fit: cover;
+      display: block;
+      flex-shrink: 0;
+      box-shadow: 0 3px 12px rgba(15, 23, 42, 0.22);
     }
     .hero-sub {
       margin: 6px 0 0;
@@ -196,8 +199,8 @@
 <body>
   <main class="page-shell">
     <div class="hero">
-      <div class="brand-mark"><span class="brand-dot"></span><span>AutoDOM Browser</span></div>
-      <p class="hero-sub">Fast, private browsing with AI DOM blueprints &amp; reusable scripts</p>
+      <div class="brand-mark"><img class="brand-logo" src="assets/arianflow-logo.png" alt="ArianFlow" /><span>ArianFlow</span></div>
+      <p class="hero-sub">Inspect. Automate. Resume.</p>
     </div>
 
     <form id="start-search-form" class="search-box" autocomplete="off">

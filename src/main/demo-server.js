@@ -336,7 +336,7 @@ function renderStartPage(homeData = {}) {
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AutoDOM — New Tab</title>
+  <title>ArianFlow — New Tab</title>
   <style>
     * { box-sizing: border-box; }
     html {
@@ -501,8 +501,8 @@ function renderStartPage(homeData = {}) {
         </svg>
       </div>
       <div>
-        <h1>AutoDOM Browser</h1>
-        <p class="subtitle">Form schema distillation, dry-run validation, and reload-persistent automation.</p>
+        <h1>ArianFlow</h1>
+        <p class="subtitle">Inspect. Automate. Resume.</p>
       </div>
     </div>
 

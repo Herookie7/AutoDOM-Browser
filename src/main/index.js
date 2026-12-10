@@ -2669,9 +2669,9 @@ function registerIpcHandlers() {
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '');
     const res = await dialog.showSaveDialog(mainWindow, {
-      title: 'Export AutoDOM Recipe',
+      title: 'Export ArianFlow Recipe',
       defaultPath: `${slug || 'workflow'}.autodom.json`,
-      filters: [{ name: 'AutoDOM Recipe', extensions: ['autodom.json', 'json'] }],
+      filters: [{ name: 'ArianFlow Recipe', extensions: ['autodom.json', 'json'] }],
     });
     if (res.canceled || !res.filePath) return { canceled: true };
     fs.writeFileSync(res.filePath, json, 'utf8');
@@ -2679,8 +2679,8 @@ function registerIpcHandlers() {
   });
   ipcMain.handle('recipes:import-file', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
-      title: 'Import AutoDOM Recipe',
-      filters: [{ name: 'AutoDOM Recipe', extensions: ['json'] }],
+      title: 'Import ArianFlow Recipe',
+      filters: [{ name: 'ArianFlow Recipe', extensions: ['json'] }],
       properties: ['openFile'],
     });
     if (res.canceled || !res.filePaths.length) return { canceled: true };
@@ -2751,15 +2751,17 @@ async function createAppWindow() {
   configureSession('persist:autodom-browser');
 
   const isHeadless = process.env.AUTODOM_HEADLESS === '1';
+  const appIconPath = path.join(__dirname, '..', 'assets', 'arianflow-icon.png');
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 920,
     minWidth: 320,
     minHeight: 320,
+    ...(fs.existsSync(appIconPath) ? { icon: appIconPath } : {}),
     ...(isHeadless
       ? { x: -32000, y: -32000, show: false, skipTaskbar: true, focusable: false, opacity: 0 }
       : { show: true }),
-    title: 'AutoDOM Browser',
+    title: 'ArianFlow: Browser Automator',
     backgroundColor: getThemeBgColor(getAppTheme()),
     webPreferences: {
       preload: path.join(__dirname, 'preload-shell.js'),
