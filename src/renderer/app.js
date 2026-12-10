@@ -2331,9 +2331,10 @@ for (const row of autodom.data) {
     }
   });
 
-  const applyViewportChoice = async (wantDesktop) => {
+  const applyViewportChoice = async (wantDesktop, forceFit = false) => {
+    const payload = wantDesktop ? true : (forceFit ? { desktopMode: false, forceFit: true } : false);
     if (api.setDesktopMode) {
-      const isDesktop = await api.setDesktopMode(wantDesktop);
+      const isDesktop = await api.setDesktopMode(payload);
       showToast(isDesktop ? 'Desktop Viewport mode enabled' : 'Fit Mobile mode enabled');
     } else if (api.toggleDesktopMode) {
       const isDesktop = await api.toggleDesktopMode();
@@ -2342,9 +2343,9 @@ for (const row of autodom.data) {
   };
 
   if (els.btnFitMobile) {
-    els.btnFitMobile.addEventListener('click', () => applyViewportChoice(false));
+    els.btnFitMobile.addEventListener('click', () => applyViewportChoice(false, true));
   }
-  els.btnDesktopMode.addEventListener('click', () => applyViewportChoice(true));
+  els.btnDesktopMode.addEventListener('click', () => applyViewportChoice(true, false));
 
   els.btnPasswords.addEventListener('click', async () => {
     if (!shellState?.drawerOpen || (isCompactMobile() && currentSheetSnap !== 'full')) {

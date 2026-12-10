@@ -10,6 +10,10 @@
       try {
         var t = localStorage.getItem('autodom_app_theme');
         if (t === 'dark' || t === 'amoled') document.documentElement.setAttribute('data-theme', t);
+        var isAndroid = typeof window.__autodomAndroidHost !== 'undefined';
+        var isCoarse = typeof window.matchMedia === 'function' && (window.matchMedia('(pointer: coarse)').matches || window.matchMedia('(any-pointer: coarse)').matches || window.matchMedia('(hover: none)').matches);
+        var isMobile = isAndroid || window.innerWidth < 768 || (isCoarse && window.innerWidth <= 1280) || (window.innerHeight <= 540 && window.innerWidth <= 1024);
+        if (isMobile) document.documentElement.classList.add('is-mobile-shell');
       } catch (e) {}
     })();
   </script>

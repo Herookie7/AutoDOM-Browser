@@ -836,10 +836,11 @@ async function applyViewportMode(tab) {
     : `globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSON.stringify(darkMode)});`;
   try {
     if (!tab.desktopMode) {
+      const forceFit = Boolean(tab.forceFitMobile);
       await wc.executeJavaScript(`
         (() => {
           if (!globalThis.__AutoDomViewportFit) { ${VIEWPORT_FIT_SOURCE} }
-          const r = globalThis.__AutoDomViewportFit.applyFitMobile(document, { viewportWidth: ${JSON.stringify(targetW)} });
+          const r = globalThis.__AutoDomViewportFit.applyFitMobile(document, { viewportWidth: ${JSON.stringify(targetW)}, force: ${JSON.stringify(forceFit)} });
           ${darkExpr}
           return r;
         })();
@@ -1445,6 +1446,7 @@ function createAndAttachTabView(tab) {
     const nextOrigin = (() => { try { return new URL(url).origin; } catch { return ''; } })();
     if (prevOrigin && nextOrigin && prevOrigin !== nextOrigin) {
       tab.hiddenSelectors = [];
+      tab.forceFitMobile = false;
     }
     tab.url = url;
     tab.xrayVisible = false;
@@ -1569,6 +1571,7 @@ function createTab(initialUrl, makeActive = true, opts = {}) {
     isSleeping: false,
     lastActiveAt: Date.now(),
     desktopMode: opts.desktopMode !== undefined ? Boolean(opts.desktopMode) : defaultDesktop,
+    forceFitMobile: Boolean(opts.forceFitMobile),
     isPrivate,
     privateDarkMode: null,
     hiddenSelectors: [],
@@ -1859,6 +1862,7 @@ function registerIpcHandlers() {
     const tab = tabs.get(activeTabId);
     if (!tab) return false;
     tab.desktopMode = !tab.desktopMode;
+    tab.forceFitMobile = false;
     if (tab.isSleeping || !tab.view) {
       wakeTab(tab);
     } else {
@@ -1869,10 +1873,13 @@ function registerIpcHandlers() {
     emitStateUpdate();
     return tab.desktopMode;
   });
-  ipcMain.handle('shell:set-desktop-mode', (_e, wantDesktop) => {
+  ipcMain.handle('shell:set-desktop-mode', (_e, arg) => {
     const tab = tabs.get(activeTabId);
     if (!tab) return false;
-    const nextDesktop = Boolean(wantDesktop);
+    const isObj = arg && typeof arg === 'object';
+    const nextDesktop = Boolean(isObj ? arg.desktopMode : arg);
+    const wantForceFit = Boolean(isObj ? arg.forceFit : !nextDesktop);
+    tab.forceFitMobile = !nextDesktop && wantForceFit;
     if (tab.desktopMode !== nextDesktop) {
       tab.desktopMode = nextDesktop;
       if (tab.isSleeping || !tab.view) {

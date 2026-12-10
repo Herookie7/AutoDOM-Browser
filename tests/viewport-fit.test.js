@@ -221,3 +221,29 @@ test('applyFitMobile avoids right-side gutter on full-width fixed/sticky headers
   assert.doesNotMatch(fitCss, /100vw\s*-\s*16px/);
   assert.match(fitCss, /html\s*\{[\s\S]*max-width:\s*100%\s*!important/);
 });
+
+test('applyFitMobile skips auto-injection when page already declares responsive meta viewport unless forced', () => {
+  const dom = new JSDOM(`
+    <!DOCTYPE html>
+    <html>
+      <head><meta name="viewport" content="width=device-width, initial-scale=1.0" /></head>
+      <body><main>Responsive App (e.g. LinkedIn / YouTube)</main></body>
+    </html>
+  `);
+  const doc = dom.window.document;
+  const autoRes = applyFitMobile(doc);
+  assert.equal(autoRes.applied, false);
+  assert.equal(autoRes.skippedResponsiveViewport, true);
+  assert.equal(doc.getElementById(STYLE_ID), null);
+
+  const forcedRes = applyFitMobile(doc, { force: true });
+  assert.equal(forcedRes.applied, true);
+  assert.ok(doc.getElementById(STYLE_ID));
+
+  // Re-running applyFitMobile on a legacy page without original viewport meta keeps Fit Mobile active
+  const legacyDom = new JSDOM(`<!DOCTYPE html><html><head></head><body><main>Legacy ERP</main></body></html>`);
+  const legacyDoc = legacyDom.window.document;
+  assert.equal(applyFitMobile(legacyDoc).applied, true);
+  assert.equal(applyFitMobile(legacyDoc).applied, true);
+  assert.ok(legacyDoc.getElementById(STYLE_ID));
+});

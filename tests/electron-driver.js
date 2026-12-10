@@ -2020,8 +2020,12 @@ async function runElectronSelfTest(ctx) {
 
   console.log('[E2E] 18. Verifying zero right-side gutter, phone landscape chrome, blank close/toast guard, hub scroll & conditional Stop emphasis...');
   let s18Base = '';
-  const stage18Server = http.createServer((_req, res) => {
+  const stage18Server = http.createServer((req, res) => {
     res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    if (req.url && req.url.startsWith('/responsive')) {
+      res.end(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1.0" /><title>Responsive App</title></head><body><main id="resp-main">Responsive</main></body></html>`);
+      return;
+    }
     res.end(`<!DOCTYPE html><html><head><title>Portal Fit Check</title></head><body>
       <header id="sticky-full" style="position:fixed;top:0;left:0;width:100%;height:46px;background:#fff;">Top Bar</header>
       <main id="content-main" style="margin-top:52px;width:100%;">Full Width Body</main>
@@ -2055,6 +2059,15 @@ async function runElectronSelfTest(ctx) {
     `);
     assert.equal(fullWidth360.hdrFitAttr, null, 'Full-width sticky header must not be shrunk as floating-panel');
     assert.ok(fullWidth360.hdrRight >= 359 && fullWidth360.mainRight >= 359, `Expected full width without right gutter: ${JSON.stringify(fullWidth360)}`);
+
+    // Pages with responsive <meta name="viewport"> must NOT auto-inject Fit Mobile width CSS
+    const respTab = createTab(`${s18Base}/responsive`, true, { desktopMode: false });
+    await waitFor(() => getTabById(respTab.id).url.includes('/responsive') && !getTabById(respTab.id).isLoading, 8000, 60, 'responsive page loaded');
+    await new Promise((r) => setTimeout(r, 150));
+    const respHasFit = await respTab.view.webContents.executeJavaScript(`Boolean(document.getElementById('__autodom-mobile-fit'))`);
+    assert.equal(respHasFit, false, 'Fit Mobile CSS must NOT auto-inject on pages with responsive meta viewport');
+    await mainWindow.webContents.executeJavaScript(`window.AutoDomBridge.closeTab(${JSON.stringify(respTab.id)});`);
+    await waitFor(() => getActiveTab()?.id === s18Tab.id, 4000, 40, 'returned to s18Tab');
 
     // Rotate to phone landscape (800x360): stays compact mobile chrome, NO desktop tab bar or Ctrl+L pill
     await resizeAndSync(800, 360);

@@ -5,8 +5,11 @@
     if (typeof window.__autodomAndroidHost !== 'undefined') return true;
     if (window.innerWidth < 768) return true;
     const coarse =
-      typeof window.matchMedia === 'function' && window.matchMedia('(hover: none) and (pointer: coarse)').matches;
-    if (coarse && window.innerWidth <= 1024) return true;
+      typeof window.matchMedia === 'function' &&
+      (window.matchMedia('(pointer: coarse)').matches ||
+        window.matchMedia('(any-pointer: coarse)').matches ||
+        window.matchMedia('(hover: none)').matches);
+    if (coarse && window.innerWidth <= 1280) return true;
     return window.innerHeight <= 540 && window.innerWidth <= 1024;
   }
 

@@ -2,17 +2,15 @@ package `in`.ariantechinnovations.arianflow
 
 import android.animation.ValueAnimator
 import android.annotation.SuppressLint
-import android.app.Activity
-import android.app.UiModeManager
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
-import android.content.res.Configuration
 import android.graphics.Color
-import android.graphics.PixelFormat
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -50,7 +48,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
-class MainActivity : Activity() {
+class MainActivity : AppCompatActivity() {
 
     private data class TabState(
         val id: String,
@@ -61,6 +59,7 @@ class MainActivity : Activity() {
         var isSleeping: Boolean = false,
         var lastActiveAt: Long = System.currentTimeMillis(),
         var desktopMode: Boolean = false,
+        var forceFitMobile: Boolean = false,
         var isPrivate: Boolean = false,
         var privateDarkMode: String? = null,
         val hiddenSelectors: MutableList<String> = mutableListOf(),
@@ -92,7 +91,6 @@ class MainActivity : Activity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var shellWebView: WebView
     private lateinit var pageContainer: FrameLayout
-    private lateinit var fullscreenContainer: FrameLayout
     private var customFullscreenView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
     private var preFullscreenOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -162,13 +160,14 @@ class MainActivity : Activity() {
         viewportFitSource = readAsset("autodom/core/viewport-fit.js")
         downloadUtilsSource = readAsset("autodom/core/download-utils.js")
         contentBlockerSource = readAsset("autodom/core/content-blocker.js")
-        mobileUa = WebSettings.getDefaultUserAgent(this).replace("; wv", "")
+        mobileUa = buildCleanMobileUa(WebSettings.getDefaultUserAgent(this))
 
         jobStore = AndroidJobStore(this)
         recipeStore = AndroidRecipeStore(this)
         vaultStore = AndroidVaultStore(this)
         browserDataStore = AndroidBrowserDataStore(this)
         sessionStore = AndroidSessionStore(this)
+        applyAppWindowTheme()
         downloadEngine = AndroidDownloadEngine(
             this,
             browserDataStore,
@@ -218,15 +217,7 @@ class MainActivity : Activity() {
             pageContainer,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         )
-        fullscreenContainer = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
-            setLayerType(View.LAYER_TYPE_NONE, null)
-            visibility = View.GONE
-            isClickable = true
-            isFocusable = true
-        }
 
-        window.setFormat(PixelFormat.TRANSLUCENT)
         window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED)
         setContentView(rootContainer)
         applyAppWindowTheme()
@@ -300,7 +291,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         uiHandler.removeCallbacks(tabSleepRunnable)
-        customFullscreenView?.let { fullscreenContainer.removeView(it) }
+        customFullscreenView?.let { (it.parent as? ViewGroup)?.removeView(it) }
         customFullscreenView = null
         customViewCallback = null
         persistSessionState()
@@ -387,11 +378,18 @@ class MainActivity : Activity() {
         s.textZoom = 100
     }
 
-    private fun supportsNativeWebDarkening(): Boolean {
-        return (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) ||
-            (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-                WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK))
+    private fun buildCleanMobileUa(rawDefaultUa: String?): String {
+        val cleaned = (rawDefaultUa ?: "").trim()
+            .replace(Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("\\(\\s*;\\s*"), "(")
+            .replace(Regex(";\\s*\\)"), ")")
+            .replace(Regex("\\bVersion/\\d+\\.\\d+\\s+"), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+        if (cleaned.isBlank() || !cleaned.contains("Chrome/", ignoreCase = true)) {
+            return "Mozilla/5.0 (Linux; Android 14; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        }
+        return cleaned
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -403,30 +401,28 @@ class MainActivity : Activity() {
         s.databaseEnabled = true
         s.allowFileAccess = true
         s.useWideViewPort = true
-        s.loadWithOverviewMode = tab.desktopMode
+        s.loadWithOverviewMode = true
         s.setSupportZoom(true)
         s.builtInZoomControls = true
         s.displayZoomControls = false
         s.textZoom = 100
         s.mediaPlaybackRequiresUserGesture = false
         s.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-        s.userAgentString = if (tab.desktopMode) desktopUa else mobileUa
+        val targetUa = if (tab.desktopMode) desktopUa else mobileUa
+        s.userAgentString = targetUa.replace(Regex(";\\s*wv\\b", RegexOption.IGNORE_CASE), "")
         val shields = browserDataStore.getShieldsForOrigin(tab.url)
         val allowThirdParty = !tab.isPrivate &&
             !(shields.optBoolean("shieldsEnabled", true) && shields.optBoolean("isolateThirdParty", true))
         CookieManager.getInstance().setAcceptThirdPartyCookies(wv, allowThirdParty)
         val pageDark = getTabDarkMode(tab)
-        val allowDark = pageDark != "off" && !isStartPageUrl(tab.url)
+        val isDarkMode = pageDark != "off" && !isStartPageUrl(tab.url)
         if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
-            WebSettingsCompat.setAlgorithmicDarkeningAllowed(s, allowDark)
-        }
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU &&
-            WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)
-        ) {
+            WebSettingsCompat.setAlgorithmicDarkeningAllowed(s, isDarkMode)
+        } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
             @Suppress("DEPRECATION")
             WebSettingsCompat.setForceDark(
                 s,
-                if (allowDark) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+                if (isDarkMode) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
             )
             if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK_STRATEGY)) {
                 @Suppress("DEPRECATION")
@@ -436,6 +432,7 @@ class MainActivity : Activity() {
                 )
             }
         }
+        wv.setLayerType(View.LAYER_TYPE_NONE, null)
         wv.setBackgroundColor(getThemeBgColor(pageDark))
         wv.scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
         wv.overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -452,6 +449,8 @@ class MainActivity : Activity() {
 
     private fun applyAppWindowTheme() {
         val theme = getAppTheme()
+        val activePageDark = activeTabId?.let { tabs[it] }?.let { getTabDarkMode(it) } ?: theme
+        val wantNight = theme != "off" || activePageDark != "off"
         val statusBg = when (theme) {
             "amoled" -> Color.BLACK
             "dark" -> Color.parseColor("#181A21")
@@ -465,17 +464,15 @@ class MainActivity : Activity() {
         val canvasBg = getThemeBgColor(theme)
         val lightIcons = theme == "off"
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            try {
-                val wantNight = theme != "off"
-                val curNight = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
-                if (wantNight != curNight) {
-                    getSystemService(UiModeManager::class.java)?.setApplicationNightMode(
-                        if (wantNight) UiModeManager.MODE_NIGHT_YES else UiModeManager.MODE_NIGHT_NO
-                    )
-                }
-            } catch (_: Exception) {
+        val targetNightMode = if (wantNight) AppCompatDelegate.MODE_NIGHT_YES else AppCompatDelegate.MODE_NIGHT_NO
+        try {
+            if (AppCompatDelegate.getDefaultNightMode() != targetNightMode) {
+                AppCompatDelegate.setDefaultNightMode(targetNightMode)
             }
+            if (delegate.localNightMode != targetNightMode) {
+                delegate.localNightMode = targetNightMode
+            }
+        } catch (_: Exception) {
         }
 
         uiHandler.post {
@@ -575,29 +572,24 @@ class MainActivity : Activity() {
         val wv = tab.webView ?: return
         val darkMode = getTabDarkMode(tab)
         uiHandler.post { wv.setBackgroundColor(getThemeBgColor(darkMode)) }
-        val isStart = isStartPageUrl(tab.url)
-        val cssDarkMode = if (supportsNativeWebDarkening()) "off" else darkMode
-        val darkExpr = if (isStart) {
-            "if (typeof window.__autodomSetStartTheme === 'function') window.__autodomSetStartTheme(${JSONObject.quote(darkMode)}); if (globalThis.__AutoDomViewportFit) globalThis.__AutoDomViewportFit.applyForceDark(document, 'off');"
-        } else {
-            "globalThis.__AutoDomViewportFit.applyForceDark(document, ${JSONObject.quote(cssDarkMode)});"
+        if (isStartPageUrl(tab.url)) {
+            val startJs = "if (typeof window.__autodomSetStartTheme === 'function') window.__autodomSetStartTheme(${JSONObject.quote(darkMode)});"
+            uiHandler.post { wv.evaluateJavascript(startJs, null) }
+            return
         }
+        val forceFit = tab.forceFitMobile
         val js = if (tab.desktopMode) {
             """
             (() => {
               if (!globalThis.__AutoDomViewportFit) { $viewportFitSource }
-              const r = globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
-              $darkExpr
-              return r;
+              return globalThis.__AutoDomViewportFit.applyDesktopViewport(document, 1280);
             })();
             """.trimIndent()
         } else {
             """
             (() => {
               if (!globalThis.__AutoDomViewportFit) { $viewportFitSource }
-              const r = globalThis.__AutoDomViewportFit.applyFitMobile(document);
-              $darkExpr
-              return r;
+              return globalThis.__AutoDomViewportFit.applyFitMobile(document, { force: $forceFit });
             })();
             """.trimIndent()
         }
@@ -695,42 +687,38 @@ class MainActivity : Activity() {
             try { callback?.onCustomViewHidden() } catch (_: Exception) {}
             return
         }
-        if (customFullscreenView != null) {
-            customFullscreenView?.let { fullscreenContainer.removeView(it) }
+        if (customFullscreenView != null && customFullscreenView !== view) {
+            customFullscreenView?.let { old -> (old.parent as? ViewGroup)?.removeView(old) }
             try { customViewCallback?.onCustomViewHidden() } catch (_: Exception) {}
         }
         preFullscreenOrientation = requestedOrientation
         customFullscreenView = view
         customViewCallback = callback
         (view.parent as? ViewGroup)?.removeView(view)
-        (fullscreenContainer.parent as? ViewGroup)?.removeView(fullscreenContainer)
-        fullscreenContainer.removeAllViews()
+        view.setLayerType(View.LAYER_TYPE_NONE, null)
+        view.setBackgroundColor(Color.BLACK)
         view.visibility = View.VISIBLE
-        fullscreenContainer.addView(
-            view,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
-        )
-        val decor = window.decorView as? ViewGroup
+        view.isClickable = true
+        view.isFocusable = true
+
+        val decor = window.decorView as? FrameLayout
         if (decor != null) {
             decor.addView(
-                fullscreenContainer,
-                ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                view,
+                FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             )
-        } else if (fullscreenContainer.parent == null) {
+        } else {
             rootContainer.addView(
-                fullscreenContainer,
+                view,
                 FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
             )
         }
         shellWebView.visibility = View.INVISIBLE
+        pageContainer.visibility = View.VISIBLE
+        activeTabId?.let { tabs[it]?.webView }?.visibility = View.VISIBLE
         window.addFlags(WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        activeTabId?.let { tabs[it]?.webView }?.evaluateJavascript(
-            "if (document.documentElement) document.documentElement.classList.add('autodom-has-fullscreen'); if (globalThis.__AutoDomViewportFit) globalThis.__AutoDomViewportFit.applyForceDark(document, 'off');",
-            null
-        )
-        fullscreenContainer.visibility = View.VISIBLE
-        fullscreenContainer.bringToFront()
-        fullscreenContainer.requestLayout()
+        view.bringToFront()
+        view.requestLayout()
         view.requestFocus()
         updateLayoutBounds()
         setFullscreenSystemUi(true)
@@ -743,19 +731,12 @@ class MainActivity : Activity() {
         customFullscreenView = null
         customViewCallback = null
         if (view != null) {
-            fullscreenContainer.removeView(view)
+            (view.parent as? ViewGroup)?.removeView(view)
         }
-        fullscreenContainer.removeAllViews()
-        fullscreenContainer.visibility = View.GONE
-        (fullscreenContainer.parent as? ViewGroup)?.removeView(fullscreenContainer)
         shellWebView.visibility = View.VISIBLE
+        pageContainer.visibility = View.VISIBLE
+        activeTabId?.let { tabs[it]?.webView }?.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        activeTabId?.let { tabs[it] }?.let { active ->
-            active.webView?.evaluateJavascript(
-                "document.documentElement && document.documentElement.classList.remove('autodom-has-fullscreen');",
-                null
-            )
-        }
         requestedOrientation = preFullscreenOrientation
         setFullscreenSystemUi(false)
         try { cb?.onCustomViewHidden() } catch (_: Exception) {}
@@ -915,7 +896,7 @@ class MainActivity : Activity() {
             for (tab in tabs.values) {
                 tab.webView?.visibility = if (tab.id == activeTabId) View.VISIBLE else View.GONE
             }
-            fullscreenContainer.bringToFront()
+            customFullscreenView?.bringToFront()
             return
         }
         val density = resources.displayMetrics.density
@@ -1111,7 +1092,14 @@ class MainActivity : Activity() {
                     uiHandler.post { exitVideoFullscreen() }
                 }
                 tab.isLoading = true
-                if (url != null) tab.url = url
+                if (url != null) {
+                    val prevHost = try { Uri.parse(tab.url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+                    val nextHost = try { Uri.parse(url).host?.lowercase() ?: "" } catch (_: Exception) { "" }
+                    if (prevHost.isNotEmpty() && nextHost.isNotEmpty() && prevHost != nextHost) {
+                        tab.forceFitMobile = false
+                    }
+                    tab.url = url
+                }
                 tab.navigatedDuringRun = true
                 tab.xrayVisible = false
                 tab.lastInspection = null
@@ -1142,6 +1130,7 @@ class MainActivity : Activity() {
                 if (tab.executingJob) tab.reloadedDuringRun = true
                 browserDataStore.recordVisit(tab.url, tab.title, tab.isPrivate)
                 syncStartPageLinks(tab)
+                if (tab.id == activeTabId) applyAppWindowTheme()
                 applyPageWebSettings(tab)
                 applyViewportMode(tab)
                 syncHiddenElements(tab)
@@ -1358,9 +1347,11 @@ class MainActivity : Activity() {
         activeTabId = tabId
         tab.lastActiveAt = System.currentTimeMillis()
         chromeAutoHidden = false
+        applyAppWindowTheme()
         if (tab.isSleeping || tab.webView == null) {
             wakeTab(tab)
         } else {
+            applyPageWebSettings(tab)
             updateLayoutBounds()
             syncChromePillForTab(tab)
         }
@@ -2281,6 +2272,7 @@ class MainActivity : Activity() {
                                 resolveShellRequest(reqId, null, "false")
                             } else {
                                 tab.desktopMode = !tab.desktopMode
+                                tab.forceFitMobile = false
                                 if (tab.isSleeping || tab.webView == null) {
                                     wakeTab(tab)
                                 } else {
@@ -2293,11 +2285,19 @@ class MainActivity : Activity() {
                             }
                         }
                         "shell:set-desktop-mode" -> {
-                            val wantDesktop = JSONObject("{\"v\":${payload ?: "false"}}").optBoolean("v", false)
+                            val trimmed = (payload ?: "false").trim()
+                            val (wantDesktop, wantForceFit) = if (trimmed.startsWith("{")) {
+                                val o = JSONObject(trimmed)
+                                Pair(o.optBoolean("desktopMode", false), o.optBoolean("forceFit", false))
+                            } else {
+                                val d = JSONObject("{\"v\":$trimmed}").optBoolean("v", false)
+                                Pair(d, !d)
+                            }
                             val tab = activeTabId?.let { tabs[it] }
                             if (tab == null) {
                                 resolveShellRequest(reqId, null, "false")
                             } else {
+                                tab.forceFitMobile = !wantDesktop && wantForceFit
                                 if (tab.desktopMode != wantDesktop) {
                                     tab.desktopMode = wantDesktop
                                     if (tab.isSleeping || tab.webView == null) {
@@ -2848,6 +2848,7 @@ class MainActivity : Activity() {
                                 next.put("darkMode", getTabDarkMode(activeTab))
                                 next.put("siteDarkMode", getTabSiteDarkOverride(activeTab))
                             }
+                            applyAppWindowTheme()
                             if (patch.has("darkenPages")) {
                                 for (t in tabs.values) {
                                     if (t.webView != null && !t.isSleeping) {

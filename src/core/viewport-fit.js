@@ -355,10 +355,33 @@
     };
   }
 
+  function getDeclaredViewportContent(doc) {
+    const rootEl = doc && doc.documentElement;
+    if (rootEl && rootEl.hasAttribute(VIEWPORT_ORIG_ATTR)) {
+      const orig = String(rootEl.getAttribute(VIEWPORT_ORIG_ATTR) || '');
+      return orig === '__none__' ? '' : orig;
+    }
+    const meta = doc && doc.querySelector ? doc.querySelector('meta[name="viewport"]') : null;
+    return meta ? String(meta.getAttribute('content') || '') : '';
+  }
+
+  function isResponsiveViewportContent(content) {
+    const raw = String(content || '').trim().toLowerCase();
+    if (!raw) return false;
+    if (/\bwidth\s*=\s*device-width\b/i.test(raw)) return true;
+    const fixedMatch = raw.match(/\bwidth\s*=\s*(\d+)\b/);
+    if (fixedMatch && Number(fixedMatch[1]) > 540) return false;
+    return /\binitial-scale\s*=/.test(raw);
+  }
+
   function applyFitMobile(doc = document, options = {}) {
     if (!doc || !doc.documentElement) return { applied: false };
     if (doc.fullscreenElement || doc.webkitFullscreenElement) {
       return { applied: false, skippedFullscreen: true };
+    }
+    if (!options.force && isResponsiveViewportContent(getDeclaredViewportContent(doc))) {
+      removeFitMobile(doc);
+      return { applied: false, skippedResponsiveViewport: true };
     }
 
     const meta = saveOriginalViewportMeta(doc);
